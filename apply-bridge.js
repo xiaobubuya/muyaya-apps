@@ -182,9 +182,10 @@ code = anchorReplace(code, servedAnchor, globalsBlock, 'globals');
 console.log('  ↳ Added AI Bridge globals + #[wasm_bindgen] functions');
 
 // 2c. Register repaint callback + SESSION_READY after app.set_theme()
-const setThemeAnchor = 'app.set_theme(&cc.egui_ctx, ThemeKind::Pro);';
+// 上游 2026-11 重构主题系统：ThemeKind::Pro → AppTheme::pro()，锚点同步更新。
+const setThemeAnchor = 'app.set_theme(&cc.egui_ctx, AppTheme::pro());';
 if (!code.includes(setThemeAnchor)) {
-  fatal('web.rs anchor "app.set_theme(&cc.egui_ctx, ThemeKind::Pro);" not found');
+  fatal('web.rs anchor "app.set_theme(&cc.egui_ctx, AppTheme::pro);" not found');
 }
 const repaintRegistration = `
                     // AI Bridge: register repaint callback + mark session ready
