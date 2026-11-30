@@ -1,0 +1,109 @@
+diff --git a/apps/photocraft-web/src/web.rs b/apps/photocraft-web/src/web.rs
+--- a/apps/photocraft-web/src/web.rs
++++ b/apps/photocraft-web/src/web.rs
+@@ -1,10 +1,14 @@
+ //! The browser shell: web `Services`, drag-and-drop, and the eframe web runner.
+ 
+ use std::cell::Cell;
++use std::cell::RefCell;
++use std::rc::Rc;
+ use std::collections::{HashMap, HashSet};
+-use std::rc::Rc;
++use photocraft_engine::EngineError;
++use photocraft_engine::Session;
++use serde_json::Value;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+@@ -22,6 +26,78 @@ const CANVAS_ID: &str = "photocraft_canvas";
+ }
+ 
+ type Served = Arc<Mutex<ServedFonts>>;
++
++// ============================================================
++// AI Command Bridge: Global Session reference for JS
++// ============================================================
++
++/// Global Session reference for #[wasm_bindgen] functions.
++/// wasm32 is single-threaded, Rc + RefCell is safe.
++static SESSION: Rc<RefCell<Option<Session>>> = Rc::new(RefCell::new(None));
++/// UI repaint callback (provided by eframe context)
++static REPAINT: Rc<Cell<Option<fn()>>> = Rc::new(Cell::new(None));
++
++/// Store Session globally for JS execute_command() calls.
++fn store_session(session: Session) {
++    *SESSION.borrow_mut() = Some(session);
++}
++
++/// Register UI repaint callback.
++fn store_repaint_callback(cb: fn()) {
++    REPAINT.replace(Some(cb));
++}
++
++/// Trigger UI repaint so eframe re-renders.
++fn trigger_repaint() {
++    if let Some(cb) = REPAINT.get() {
++        cb();
++    }
++}
++
++/// Execute command and trigger repaint.
++fn execute_and_repaint(id: &str, params: Value) -> photocraft_engine::Result<Value> {
++    let mut session = SESSION.borrow_mut();
++    let Some(ref mut s) = *session else {
++        return Err(EngineError::NoDocument);
++    };
++    let result = s.execute(id, params)?;
++    trigger_repaint();
++    Ok(result)
++}
++
++/// Check if there is an active Session.
++#[wasm_bindgen]
++pub fn has_session() -> bool {
++    SESSION.borrow().is_some()
++}
++
++/// Execute a PhotoCraft command.
++/// @param id - Command ID, e.g. "adjust.exposure"
++/// @param params_json - JSON string params, e.g. '{"amount":0.3}'
++/// @returns JSON string result
++#[wasm_bindgen]
++pub fn execute_command(id: &str, params_json: &str) -> Result<String, String> {
++    let params: Value = serde_json::from_str(params_json)
++        .map_err(|e| format!("Invalid JSON params: {e}"))?;
++    match execute_and_repaint(id, params) {
++        Ok(result) => Ok(result.to_string()),
++        Err(e) => Err(e.to_string()),
++    }
++}
++
++/// Trigger UI repaint.
++#[wasm_bindgen]
++pub fn request_repaint() {
++    trigger_repaint();
++}
+ 
+ pub fn start() {
+     eframe::WebLogger::init(log::LevelFilter::Info).ok();
+@@ -88,6 +164,8 @@ pub fn start() {
+             let (database, presets, mut preset_warnings) = match crate::indexed_presets::load().await {
+                 Ok((db, bridge, warnings)) => (Some(db), bridge, warnings),
+                 Err(e) => {
+                     let bridge = crate::preset_bridge::Bridge::default();
+                     bridge.unavailable(e);
+                     (None, bridge, Vec::new())
+                 }
+             };
++            store_session(session.clone());
+             let pen_target = canvas.clone();
+             let result = eframe::WebRunner::new()
+                 .start(
+                     ca
+@@ -100,6 +178,9 @@ pub fn start() {
+                     .unwrap();
+                 let app = PhotocraftApp::new(session, services);
+                 app.set_theme(&cc.egui_ctx, ThemeKind::Pro);
++                let ctx_clone = cc.egui_ctx.clone();
++                store_repaint_callback(move || { ctx_clone.request_repaint(); });
+                 let wake = app.wake.clone();
+                 if let Some(database) = database {
