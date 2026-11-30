@@ -135,10 +135,17 @@ grep -q 'src="ai-widget.js"' photocraft/index.html \
   || fail "photocraft/index.html 缺 <script src=\"ai-widget.js\">"
 ok "photocraft/index.html: shim + script 标签都在"
 
-[ -f lightcraft/index.html ] || fail "缺 lightcraft/index.html"
-grep -q 'src="\.\./ai-widget.js"' lightcraft/index.html \
-  || fail "lightcraft/index.html 缺 <script src=\"../ai-widget.js\">"
-ok "lightcraft/index.html: script 标签在"
+# lightcraft/ 由 deploy-apps.yml 的 job2（deploy-web-apps，needs=build-wasm）
+# 在本 job 之后才拉上游包生成。首次冷启动时 job1 跑到这里 lightcraft/ 还不存在，
+# 不能因为 job2 还没跑就判 PhotoCraft 构建失败（否则鸡生蛋：job1 挂 → job2 永不跑）。
+# 所以：lightcraft/ 在场才校验它的 script 标签，不在场就跳过（job2 会补上）。
+if [ -f lightcraft/index.html ]; then
+  grep -q 'src="\.\./ai-widget.js"' lightcraft/index.html \
+    || fail "lightcraft/index.html 缺 <script src=\"../ai-widget.js\">"
+  ok "lightcraft/index.html: script 标签在"
+else
+  ok "lightcraft/index.html 暂缺 —— job2（deploy-web-apps）会生成，此处跳过"
+fi
 
 echo "=== 6. ai-widget.js 两份必须一致 ==="
 [ -f ai-widget.js ] || fail "根目录缺 ai-widget.js"
