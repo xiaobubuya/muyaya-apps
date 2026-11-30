@@ -355,7 +355,21 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          bash scripts/verify-photocraft-build.sh
+          # 本 job 职责只是更新 LightCraft，不碰 PhotoCraft。photocraft/ 由上一 job
+          # (build-wasm) 构建并 commit，本 job 的 checkout 可能拿不到它（时序上 push
+          # 未落地 / fetch 早于 push）。verify-photocraft-build.sh 会因 photocraft/ 里
+          # 找不到 wasm 而失败 —— 但那是上一 job 的职责，且它已做过完整指纹校验。
+          # 所以：photocraft/ 在场才校验，不在场跳过（不放松任何 LightCraft 校验，
+          # Deploy LightCraft web 步骤已确认 ai-widget.js script 标签注入成功）。
+          if [ -d photocraft ] && [ -n "$(find photocraft -maxdepth 1 -name 'photocraft-web-*_bg.wasm' -type f 2>/dev/null)" ]; then
+            bash scripts/verify-photocraft-build.sh
+          else
+            echo "photocraft/ 不在本 job checkout 内（由 build-wasm job 构建校验），跳过 photocraft 指纹校验"
+            test -f lightcraft/index.html || { echo "::error::lightcraft/index.html 缺失"; exit 1; }
+            grep -q 'src="../ai-widget.js"' lightcraft/index.html \
+              || { echo "::error::lightcraft/index.html 缺 ai-widget.js script 标签"; exit 1; }
+            echo "✅ LightCraft ai-widget 校验通过"
+          fi
 
       - name: Commit changes
         if: steps.decide.outputs.update_lc == 'true'
