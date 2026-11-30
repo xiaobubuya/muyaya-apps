@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <title>PhotoCraft</title>
+  
+<script type="module">
+import init, * as bindings from './photocraft-web-a758109895c470b6.js';
+
+const wasm = await init({ module_or_path: './photocraft-web-799a9be3c2e18354_bg.wasm' });
+
+
+window.wasmBindings = bindings;
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script>
+
+<script type="module">
+// pc-ui-language-preset: 引擎启动前预置界面语言。
+//
+// 引擎在启动时读 localStorage 的 photocraft.preferences（web.rs 的 load_prefs），
+// 所以必须在 wasm init 之前把 interface.language 改掉。execute_command 那条路
+// 走不通：命令要等 WebShell::logic() 消费队列，而新页面加载后没有交互就不产帧。
+//
+// 只在已有完整 preferences 时改（新用户结构未知，交给下方的命令路径）。
+(function presetUiLanguage() {
+    try {
+        const KEY = 'photocraft.preferences';
+        const raw = localStorage.getItem(KEY);
+        // 新用户没有 prefs 也照样写：Preferences 结构体带 #[serde(default)]，
+        // 缺失字段由引擎用默认值填充，所以 {"interface":{"language":"zh-hans"}} 合法。
+        const prefs = raw ? JSON.parse(raw) : {};
+        const cur = prefs && prefs.interface && prefs.interface.language;
+        if (cur && cur !== 'auto') return; // 用户已显式选过，尊重它
+        prefs.interface = prefs.interface || {};
+        prefs.interface.language = 'zh-hans';
+        localStorage.setItem(KEY, JSON.stringify(prefs));
+        console.log('[i18n] 已在引擎启动前把界面语言设为简体中文');
+    } catch (e) { /* localStorage 不可用或格式异常，忽略 */ }
+})();
+</script>
+
+<script type="module">
+// AI Bridge API shim: expose Trunk wasm-bindgen exports on window.
+// The Trunk-generated script uses await init(), so wasmBindings is set
+// asynchronously. Listen for TrunkApplicationStarted to guarantee order.
+window.addEventListener('TrunkApplicationStarted', () => {
+    const b = window.wasmBindings;
+    if (b && typeof b.execute_command === 'function') window.execute_command = b.execute_command;
+    if (b && typeof b.has_session === 'function') window.has_session = b.has_session;
+    if (b && typeof b.request_repaint === 'function') window.request_repaint = b.request_repaint;
+    // window.photocraft.hasImage() — ai-widget.js uses this to detect the editor.
+    // Use has_session() (bridge API) instead of the old canvas.toDataURL() hack.
+    window.photocraft = {
+        hasImage: () => { try { return b.has_session ? b.has_session() : false; } catch(e) { return false; } },
+        apiVersion: 'bridge'
+    };
+    initUiLanguage();
+    // pc-ui-language: 界面语言默认简体中文。
+    //
+    // 为什么不 await execute_command：bridge 的 execute_command 用 poll_fn 轮询
+    // 一个 AtomicBool，而 wasm 侧的 waker 不会重新 poll 它——实测该 Promise
+    // 永久 pending（即使 request_repaint 也一样）。但命令本身会入队，并在
+    // WebShell::logic() 下一次运行时执行。所以这里 fire-and-forget。
+    //
+    // 是否要设：直接读 localStorage 里的 preferences（引擎启动时也读它），
+    // 避开命令队列；用户显式选过其它语言就不动。
+    function initUiLanguage() {
+        const PREF_KEY = 'photocraft.preferences';
+        const isDefault = () => {
+            try {
+                const raw = localStorage.getItem(PREF_KEY);
+                const prefs = raw ? JSON.parse(raw) : null;
+                const cur = prefs && prefs.interface && prefs.interface.language;
+                return !cur || cur === 'auto';
+            } catch (e) {
+                return true; // 读不出来就按默认处理，引擎会自己保底
+            }
+        };
+        const apply = () => {
+            if (!isDefault()) return;
+            try {
+                if (typeof window.execute_command !== 'function') return;
+                window.execute_command('prefs.set', '{"path":"interface.language","value":"zh-hans"}');
+                if (window.request_repaint) window.request_repaint();
+                console.log('[i18n] 界面语言已设为简体中文');
+            } catch (e) {
+                console.warn('[i18n] 设置语言失败:', e);
+            }
+        };
+        // 桥接就绪后先试一次（此时可能还没有帧，命令会等到下一次 logic）
+        let tries = 25;
+        const waitBridge = () => {
+            if (typeof window.execute_command === 'function' && window.has_session && window.has_session()) {
+                apply();
+                return;
+            }
+            if (--tries > 0) setTimeout(waitBridge, 200);
+        };
+        setTimeout(waitBridge, 200);
+        // 兜底：用户第一次交互必然产生帧，此时命令一定会被 logic() 消费
+        ['pointerdown', 'keydown'].forEach((ev) =>
+            window.addEventListener(ev, () => apply(), { once: true, passive: true }));
+    }
+});
+</script>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #262626; }
+    #photocraft_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    #photocraft_loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 0 16px; text-align: center; color: #b8b8b8; font: 14px system-ui, sans-serif; pointer-events: none; }
+    #photocraft_loading p { margin: 0 0 8px; max-width: 420px; line-height: 1.5; }
+    #photocraft_loading a { color: #e0e0e0; pointer-events: auto; }
+    /* The app removes this element once it runs. If the WebAssembly never downloads or doesn't match
+       this page, no Rust runs to say so, so the page itself shows what to do after a while. */
+    #photocraft_stalled { color: #8c8c8c; visibility: hidden; animation: photocraft-stalled 0s 20s forwards; }
+    @keyframes photocraft-stalled { to { visibility: visible; } }
+    /* Revealed by the app when the module traps (an allocation it could not satisfy, or a panic):
+       the page would otherwise sit on the last frame, frozen. Static text, so it shows even if Rust
+       can no longer build any. */
+    #photocraft_stopped { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 0 16px; text-align: center; color: #e0e0e0; background: rgba(38, 38, 38, 0.92); font: 14px system-ui, sans-serif; pointer-events: auto; }
+    #photocraft_stopped[hidden] { display: none; }
+    #photocraft_stopped p { margin: 0 0 8px; max-width: 460px; line-height: 1.5; }
+    #photocraft_stopped a { color: #ffffff; }
+    #photocraft_stopped_detail { color: #b8b8b8; }
+  </style>
+  <noscript>
+    <style>#photocraft_loading > p { display: none; }</style>
+  </noscript>
+<link rel="modulepreload" href="./photocraft-web-a758109895c470b6.js" crossorigin="anonymous" integrity="sha384-gWi8lmurCyX8CWCcANtYFFngz+qpAnciPIjaVMtFhfdpWwE9wqR7YXVpQU5IM79v"><link rel="modulepreload" href="./snippets/eframe-d31a8450ea12dfc1/inline0.js" crossorigin="anonymous" integrity="sha384-uPZQ72BwgZ4v7Km6+UIFbkDDlt7ShGEsAVEHVN/+wZSGFhItJZB83iKMFQXauTSs"><link rel="preload" href="./photocraft-web-799a9be3c2e18354_bg.wasm" crossorigin="anonymous" integrity="sha384-awDxNjNwpQu0Ptpq9mB7w3YCQtwaF4Y5wweqWjjBrJKKvXRxgj+7eYy8gJ7J+MbD" as="fetch" type="application/wasm"></head>
+<body>
+  <canvas id="photocraft_canvas"></canvas>
+  <div id="photocraft_loading">
+    <noscript>
+      <p>PhotoCraft needs JavaScript to run. Allow JavaScript for this site, then <a href="">Reload</a> to start.</p>
+    </noscript>
+    <p>Loading PhotoCraft&hellip;</p>
+    <p id="photocraft_stalled">This is taking longer than usual. If PhotoCraft doesn't start, its files may have failed to
+      download or come from a different version of this page. <a href="">Reload</a> to try again; the browser
+      console lists what failed.</p>
+  </div>
+  <div id="photocraft_stopped" hidden role="alert">
+    <p><strong>PhotoCraft stopped.</strong></p>
+    <p>Changes since the last save in this tab can't be recovered. <a href="">Reload</a> to start again.</p>
+    <p id="photocraft_stopped_detail"></p>
+  </div>
+<script src="ai-widget.js"></script>
+</body>
+</html>
