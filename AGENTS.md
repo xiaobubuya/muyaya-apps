@@ -1,33 +1,40 @@
-# AGENTS.md — muyaya 前端/静态应用仓库
+# AGENTS.md — muyaya-apps 静态应用构建管线仓库
 
 > 本文档是进入本仓库的唯一入口。**文档真相来源在 `openspec/`**；改行为先看能力 spec。
 
 ## 这是什么
 
-两人自用的婚纱照相册站点所依赖的**静态应用源码与构建产物**。仓库名还叫
-`xiaobubuya.github.io`，但**已经不用 GitHub Pages 了**（2026-11-13 起）。
+muyaya 站点三个静态应用（PhotoCraft / LightCraft / CADCraft）的**构建管线 +
+命令桥补丁 + 部署脚本**专用仓。2026-11-30 从 `xiaobubuya.github.io` 迁出，
+专仓只管「怎么把带 AI Bridge 的 wasm 构建出来、怎么部署到服务器」。
 
-线上由一个 nginx 直接托管（百度云北京 `120.48.86.101`，Let's Encrypt 证书，
-DNS 在阿里云云解析 `dns1/dns2.hichina.com`）：
+本仓库职责：
+- `.github/workflows/` — CI 编译 PhotoCraft/CADCraft（打命令桥补丁）→ 提交产物回本仓
+- `apply-bridge.js` / `apply-bridge-cad.js` / `cad-shim.js` — 构建时打的命令桥补丁
+- `ai-widget.js` — AI 悬浮球本体（全站唯一源）
+- `scripts/` — 部署脚本（rsync 产物 → `/var/www/`）
+- `photocraft-build.lock` — wasm 指纹锁（防呆，确保是 AI Bridge 构建）
+
+不归本仓库管：
+- 相册主站前端 → `muyaya-web` 仓库（rsync 到 `/var/www/muyaya`）
+- 姿势图库 → 独立构建（`/var/www/pose`）
+
+线上由 nginx 直接托管（百度云北京 `120.48.86.101`，Let's Encrypt 证书，
+DNS 在阿里云云解析 `dns1/dns2.hichina.com`），本仓库的产物落到：
 
 ```
 muyaya.world            → nginx :443（80 只做 ACME + 301）
-  /                       muyaya-web 仓库 rsync 到 /var/www/muyaya（相册前端主站）
-  /photocraft/            /var/www/photocraft   ← 本仓库 photocraft/
+  /                       muyaya-web 仓库 rsync 到 /var/www/muyaya（相册前端主站，别处管）
+  /photocraft/            /var/www/photocraft   ← 本仓库 CI 构建的 photocraft/
   /lightcraft/            /var/www/lightcraft   ← 本仓库 lightcraft/ + ai-widget.js
-  /pose/                  /var/www/pose（独立构建的姿势图库）
-  /ai/                    → 127.0.0.1:3000  ai-agent-server（同源反代，无隧道）
-  /api/                   → 127.0.0.1:8082  album-api（Java）
-  /auth/ /oauth2/ /login/ → 127.0.0.1:8081  account-api（Java）
-  /tv                     → 127.0.0.1:8080  LibreTV，白名单，仅站长本人
-tv.muyaya.world         → 只有证书 + 301 到 muyaya.world/tv（不承载内容）
+  /cadcraft/              /var/www/cadcraft     ← 本仓库 CI 构建的 cadcraft/
+  /pose/ /ai/ /api/ /auth/ /tv             → 别的服务，与本仓库无关
 ```
 
-⚠️ 本仓库的旧 GitHub Pages 前端（`index.html` / `album.html` / `app.js` / `sw.js` /
-`share.html` / 测试等）已于 2026-11-13 **删除**，线上由 `muyaya-web` 仓库取代
-（那边用相对路径 `/api`，不写死任何后端域名）。本仓库现在只剩静态应用相关的东西。
+⚠️ 本仓库**没有** GitHub Pages（迁移时 `has_pages: false`）。旧 `xiaobubuya.github.io`
+仓已退役，只作历史归档——别再往那边提交建仓相关的东西。
 
-前端仓库是**公开**仓库。
+本仓库是**公开**仓库（CI 免费额度无限）。
 
 ## 怎么部署到服务器
 
