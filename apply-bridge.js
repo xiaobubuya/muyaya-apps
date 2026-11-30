@@ -60,13 +60,16 @@ function appendBefore(code, marker, block, label) {
 const cargoPath = CARGO_TOML;
 const cargoContent = fs.readFileSync(cargoPath, 'utf8');
 
-// Check if serde_json is in [dependencies] (not [dev-dependencies])
+// Check [dependencies] section (not [dev-dependencies])
 const depSectionMatch = cargoContent.match(/\[dependencies\]([\s\S]*?)(?=\n\[|$)/);
 const depSection = depSectionMatch ? depSectionMatch[1] : '';
 const hasSerdeRuntime = depSection.includes('serde_json');
+// 上游 2026-11 自带 serde_json，但 futures-util 仍需我们补（web.rs poll_fn 用）。
+// 两者独立判断，别绑在一起——否则上游有 serde_json 时 futures-util 被漏加 → E0433。
+const hasFuturesUtil = depSection.includes('futures-util') || depSection.includes('futures_util');
 
-if (hasSerdeRuntime) {
-  console.log('  ↳ Cargo.toml already has serde_json in [dependencies]');
+if (hasSerdeRuntime && hasFuturesUtil) {
+  console.log('  ↳ Cargo.toml already has serde_json + futures-util in [dependencies]');
 } else {
   // Insert after "log = { workspace = true }" inside [dependencies]
   const depAnchor = 'log = { workspace = true }';
@@ -75,10 +78,13 @@ if (hasSerdeRuntime) {
   }
   const depIdx = cargoContent.indexOf(depAnchor);
   const depEnd = depIdx + depAnchor.length;
-  const newDeps = `${depAnchor}\nserde_json = { workspace = true }\nfutures-util = "0.3"`;
+  let added = [];
+  let newDeps = depAnchor;
+  if (!hasSerdeRuntime) { newDeps += '\nserde_json = { workspace = true }'; added.push('serde_json'); }
+  if (!hasFuturesUtil) { newDeps += '\nfutures-util = "0.3"'; added.push('futures-util'); }
   const patched = cargoContent.slice(0, depIdx) + newDeps + cargoContent.slice(depEnd);
   fs.writeFileSync(cargoPath, patched);
-  console.log('  ↳ Added serde_json + futures-util to Cargo.toml [dependencies]');
+  console.log('  ↳ Added to Cargo.toml [dependencies]: ' + added.join(', '));
 }
 
 // ── 2. Patch web.rs ──────────────────────────────────────────────────────────
