@@ -182,6 +182,26 @@ jobs:
           # `cp -a "$WASM_DIR"/.` 连隐藏文件与子目录一并复制，子目录依赖不再丢。
           cp -a "$GITHUB_WORKSPACE/$WASM_DIR"/. photocraft/
 
+          # ── index.html：用定制模板替换 Trunk 原版 ─────────────────────────
+          # 上面的 rm -f 会删掉 index.html，cp -a 再放回 Trunk 生成的原版，
+          # 于是加载进度条和浏览器缓存检测就被冲掉了（2026-12-01 踩过）。
+          # 用 templates/photocraft-index.template.html 重建，只填两个哈希文件名。
+          if [ -f templates/photocraft-index.template.html ]; then
+            WASM_NAME=$(basename "$(ls photocraft/photocraft-web-*_bg.wasm | head -1)")
+            JS_NAME=$(basename "$(ls photocraft/photocraft-web-[0-9a-f]*.js | grep -v boot | head -1)")
+            echo "  模板替换: wasm=$WASM_NAME js=$JS_NAME"
+            sed -e "s/__WASM_FILE__/$WASM_NAME/g" -e "s/__JS_FILE__/$JS_NAME/g" \
+              templates/photocraft-index.template.html > photocraft/index.html
+            grep -q 'pc_progress_text' photocraft/index.html \
+              || { echo "::error::index.html 缺进度条（模板替换失败）"; exit 1; }
+            grep -q "$WASM_NAME" photocraft/index.html \
+              || { echo "::error::index.html 里没有 wasm 文件名"; exit 1; }
+            echo "ok: index.html 已用模板重建（进度条 + 缓存检测）"
+          else
+            echo "::warning::templates/photocraft-index.template.html 不存在，沿用 Trunk 原版 index.html（无进度条）"
+          fi
+
+
           # ── Inject ai-widget.js (post-build) ──
           # 用 sed 而不是 python heredoc —— heredoc 体若缩进为 0 会终止 YAML 的 run: | block，
           # 整个 workflow 解析失败（run #28 就是那样挂的）。
@@ -338,6 +358,20 @@ jobs:
           rm -rf "$EXTRACT"
 
           test -f lightcraft/index.html || { echo "::error::lightcraft/index.html 缺失，解包失败"; exit 1; }
+
+          # ── index.html：用定制模板替换上游原版 ───────────────────────────
+          # 上游 zip 里的 index.html 没有加载进度条和缓存检测，解包会覆盖掉我们的定制
+          # （2026-12-01 踩过）。LightCraft 的 index.html 文件名固定、无哈希变体，
+          # 所以直接整文件替换即可。
+          if [ -f templates/lightcraft-index.template.html ]; then
+            cp templates/lightcraft-index.template.html lightcraft/index.html
+            grep -q 'lc_progress_text' lightcraft/index.html \
+              || { echo "::error::lightcraft index.html 缺进度条（模板替换失败）"; exit 1; }
+            echo "ok: lightcraft/index.html 已用模板替换（进度条 + 缓存检测）"
+          else
+            echo "::warning::templates/lightcraft-index.template.html 不存在，沿用上游原版 index.html（无进度条）"
+          fi
+
 
           # 上游包里没有 <script src="../ai-widget.js"> 标签，必须在部署后注入，
           # 否则解包 = 悬浮球消失（d325301 删掉的 88 行里有它）。

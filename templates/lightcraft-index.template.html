@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LightCraft</title>
+  <link rel="icon" href="data:,">
+  <meta name="description" content="LightCraft: open-source photo library and raw developer, running in your browser (WASM).">
+  <style>
+    :root { color-scheme: dark; }
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #1c1c1c; }
+    canvas#lightcraft_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    #lightcraft_loading {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      color: #b8b8b8; font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; pointer-events: none;
+    }
+    /* 加载进度条（2026-12-01） */
+    #lightcraft_loading .lc-lp { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 0 16px; }
+    #lightcraft_loading .lc-lp p { margin: 0 0 8px; max-width: 440px; }
+    #lc_progress_track { width: min(360px, 76vw); height: 6px; margin: 4px 0 10px; border-radius: 3px;
+      background: rgba(255, 255, 255, 0.14); overflow: hidden; }
+    #lc_progress_fill { width: 0%; height: 100%; border-radius: 3px; background: #d4d4d4; transition: width 0.2s linear; }
+    #lc_progress_text { color: #9a9a9a; font-size: 13px; font-variant-numeric: tabular-nums; }
+    #lightcraft_status { position: absolute; left: 0; bottom: 0; width: 1px; height: 1px; overflow: hidden; }
+  </style>
+</head>
+<body>
+  <canvas id="lightcraft_canvas"></canvas>
+  <div id="lightcraft_loading">
+    <div class="lc-lp">
+      <p>Loading LightCraft&hellip;</p>
+      <div id="lc_progress_track" role="progressbar" aria-label="LightCraft 引擎下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div id="lc_progress_fill"></div>
+      </div>
+      <p id="lc_progress_text">正在连接服务器…</p>
+    </div>
+  </div>
+  <div id="lightcraft_status" aria-live="polite"></div>
+  <script type="module">
+    import init, { start, command } from "./lightcraft_web.js";
+
+    // -----------------------------------------------------------------------
+    // 加载进度（2026-12-01）：wasm 32MB + 中文字体 16MB，原来只有一句
+    // "Loading LightCraft…"。这里把两个文件并行流式下载、显示合计进度，
+    // 下完再 WebAssembly.compile(bytes) 代替 compileStreaming，下游完全不变。
+    //
+    // 分母不用 Content-Length：线上 nginx 用 brotli_static 发 .br，Content-Length
+    // 是压缩后大小（wasm 约 8MB / 字体约 11MB），而 response.body 读出来的是解压后
+    // 的字节。所以用解压后大小作参考值；参考值过时（换版本）就自适应放大，
+    // 进度最多停在 99%，不会出现 300% 这种鬼数字。
+    //
+    // 降级：body 不支持 getReader()（老浏览器）或下载报错时，退回原来的
+    // compileStreaming(fetch(...)) 路径——没有进度，但一定能加载。
+    // -----------------------------------------------------------------------
+    const PARTS = {
+      wasm: { key: 'wasm', url: './lightcraft_web_bg.wasm', bytes: 32452275 }, // 解压后大小
+      font: { key: 'font', url: './lightcraft_zh_hans.otf', bytes: 16437364 }, // 解压后大小
+    };
+    const lcState = { wasm: 0, font: 0 };
+    const lcTotals = { wasm: PARTS.wasm.bytes, font: PARTS.font.bytes };
+    let lcStage = 'download'; // download → compile → init / fallback
+    let lcSamples = [];       // 每 500ms 采一次 {t, got}，速度取最近 3 段平均
+    let lcLastChunk = 0;
+    let lcUi = null;
+
+    const mb = (n) => (n / 1048576).toFixed(1);
+    const lcGot = () => lcState.wasm + lcState.font;
+    const lcTotal = () => lcTotals.wasm + lcTotals.font;
+
+    function lcSpeed() {
+      if (lcSamples.length < 2) return 0;
+      const a = lcSamples[0], b = lcSamples[lcSamples.length - 1];
+      const dt = (b.t - a.t) / 1000;
+      return dt > 0 ? (b.got - a.got) / dt : 0;
+    }
+
+    function lcRender() {
+      if (!lcUi || !lcUi.fill || !lcUi.text) return;
+      if (lcStage === 'compile' || lcStage === 'init') {
+        lcUi.fill.style.width = '100%';
+        if (lcUi.track) lcUi.track.setAttribute('aria-valuenow', '100');
+        lcUi.text.textContent = lcStage === 'compile'
+          ? '下载完成，正在编译 WebAssembly 模块…（这一步没有进度，通常几秒）'
+          : '正在启动引擎…';
+        return;
+      }
+      if (lcStage === 'fallback') {
+        lcUi.text.textContent = '下载中断，正在用普通方式重试…';
+        return;
+      }
+      const denom = lcTotal();
+      const frac = denom > 0 ? Math.min(lcGot() / denom, 0.995) : 0;
+      lcUi.fill.style.width = (frac * 100).toFixed(1) + '%';
+      if (lcUi.track) lcUi.track.setAttribute('aria-valuenow', String(Math.round(frac * 100)));
+      const sp = lcSpeed();
+      let line = denom > 0 ? `${mb(lcGot())} / ${mb(denom)} MB` : `${mb(lcGot())} MB`;
+      if (sp > 0.05) {
+        const left = Math.max(0, denom - lcGot()) / sp;
+        if (lcFromCache) {
+
+          line += ' · 从浏览器缓存读取（未走网络，无流量）';
+
+        } else {
+
+          line += ` · ${(sp / 1048576).toFixed(1)} MB/s · 预计剩余 ${left < 1 ? '不到 1' : Math.ceil(left)} 秒 · 会存入浏览器缓存，下次免下载`;
+
+        }
+      }
+      if (lcLastChunk && performance.now() - lcLastChunk > 12000) line += ' · 12 秒没有新数据，连接可能卡住了';
+      lcUi.text.textContent = line;
+    }
+
+    const lcTick = setInterval(() => {
+      if (lcStage !== 'download') return;
+      lcSamples.push({ t: performance.now(), got: lcGot() });
+      if (lcSamples.length > 4) lcSamples.shift(); // 4 个采样点 = 3 段 ≈ 1.5 秒
+      lcRender();
+    }, 500);
+
+
+    // ── 来自缓存？ ──────────────────────────────────────────────────────────
+
+    // 重复访问时 wasm 已在浏览器 HTTP 缓存里，lcDownload 读的是本地副本，
+
+    // 没有网络下载。但进度条照样会动、照样算"速度"，用户会误以为在下东西。
+
+    // 用 only-if-cached 探一次（同源可用）：命中就复用这个 response 并标记缓存，
+
+    // 界面上改成"从浏览器缓存读取"，不再显示 MB/s 和预计剩余。
+
+    let lcFromCache = true;   // 目前读过的部分是否全部来自缓存
+
+    let lcSawNetwork = false; // 是否发生过真实下载
+
+    async function lcFetchTracked(url) {
+
+      if (!lcSawNetwork) {
+
+        try {
+
+          const probe = await fetch(url, { cache: 'only-if-cached', mode: 'same-origin' });
+
+          if (probe.ok) return probe;
+
+        } catch (e) { /* 未命中缓存：only-if-cached 会 reject，属正常 */ }
+
+      }
+
+      lcFromCache = false;
+
+      lcSawNetwork = true;
+
+      return await fetch(url);
+
+    }
+
+
+    // 流式下载一个文件。返回 Uint8Array；老浏览器（无 getReader）走一次性 arrayBuffer。
+    async function lcDownload(part) {
+      const res = await lcFetchTracked(part.url);
+      if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + part.url);
+      if (!res.body || typeof res.body.getReader !== 'function') {
+        const buf = await res.arrayBuffer();
+        lcState[part.key] = buf.byteLength;
+        lcTotals[part.key] = buf.byteLength;
+        return new Uint8Array(buf);
+      }
+      const cl = Number(res.headers.get('content-length')) || 0;
+      lcTotals[part.key] = Math.max(cl, part.bytes);
+      const reader = res.body.getReader();
+      const chunks = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        chunks.push(value);
+        lcState[part.key] += value.byteLength;
+        if (lcState[part.key] > lcTotals[part.key]) lcTotals[part.key] = Math.ceil(lcState[part.key] * 1.02);
+        lcLastChunk = performance.now();
+      }
+      const bytes = new Uint8Array(lcState[part.key]);
+      let off = 0;
+      for (const c of chunks) { bytes.set(c, off); off += c.byteLength; }
+      chunks.length = 0;
+      return bytes;
+    }
+
+    (async () => {
+      lcUi = {
+        root: document.getElementById('lightcraft_loading'),
+        track: document.getElementById('lc_progress_track'),
+        fill: document.getElementById('lc_progress_fill'),
+        text: document.getElementById('lc_progress_text'),
+      };
+      // The Chinese font is a separate file: embedding it would exceed the host's WASM size limit.
+      // Font-free development builds can still run, with the same missing-glyph warning as before.
+      const fontPromise = lcDownload(PARTS.font).catch((e) => {
+        console.warn('[load] 中文字体下载失败，继续加载（缺字会警告）', e);
+        lcTotals.font = lcState.font; // 别让进度永远卡在字体那一段
+        return new Uint8Array();
+      });
+      // Compile once; the render workers (worker.js) instantiate the same compiled module.
+      let module, font;
+      try {
+        const [wasmBytes, fontBytes] = await Promise.all([lcDownload(PARTS.wasm), fontPromise]);
+        lcStage = 'compile';
+        lcRender();
+        module = await WebAssembly.compile(wasmBytes);
+        font = fontBytes;
+      } catch (e) {
+        console.warn('[load] 带进度的下载失败，回退到 compileStreaming：', e);
+        lcStage = 'fallback';
+        lcRender();
+        module = await WebAssembly.compileStreaming(fetch(PARTS.wasm.url));
+        font = await fontPromise;
+      }
+      clearInterval(lcTick);
+      lcStage = 'init';
+      lcRender();
+      globalThis.lightcraftModule = module;
+      await init({ module_or_path: module });
+      // automation: `await lightcraft.command("library.info", "{}")` → JSON text
+      globalThis.lightcraft = { command };
+      start(font);
+
+      // 默认界面语言：简体中文（与 PhotoCraft 保持一致）。
+      // LightCraft 上游默认英文（i18n::default_language() → Locale::En），
+      // 只能在 start() 之后通过控制通道切；而命令通道要等 UI 起来才响应，
+      // 所以这里轮询重试，成功一次就写标记，之后不再打扰（尊重用户后续手改）。
+      // 中文界面依赖同目录的 lightcraft_zh_hans.otf（上面已 fetch 进 start(font)）。
+      (function presetUiLanguage() {
+        const LANG_DEFAULTED = 'lightcraft.preferredLanguageSet';
+        try { if (localStorage.getItem(LANG_DEFAULTED)) return } catch (e) { return }
+        let tries = 0;
+        const attempt = async () => {
+          tries += 1;
+          try {
+            await command('app.language.simplifiedChinese', '{}');
+            try { localStorage.setItem(LANG_DEFAULTED, 'zh-hans') } catch (e) {}
+            console.log('[i18n] 界面语言已设为简体中文');
+            return;
+          } catch (e) {
+            if (tries < 20) setTimeout(attempt, 500);
+          }
+        };
+        setTimeout(attempt, 800);
+      })();
+    })().catch((e) => {
+      console.error(e);
+      const el = document.getElementById("lightcraft_loading");
+      if (el) el.textContent = "LightCraft failed to load: " + e;
+    });
+  </script>
+<script src="../ai-widget.js"></script>
+</body>
+</html>
