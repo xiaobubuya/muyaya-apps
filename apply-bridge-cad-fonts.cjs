@@ -131,10 +131,21 @@ fn web_has_cjk() -> bool {
 ` + embeddedAnchor
   theme = anchorReplace(theme, embeddedAnchor, webFontsBlock, 'embedded_ui_faces 前置')
 
-  // 1c. can_show：zh 也认注册字体
+  // 1c. can_show：zh 直接放行
+  //
+  // 为什么要无条件 true：wasm 构建里 cjk_font() / embedded_script() 永远是 false
+  // （没有系统字体、也没嵌 craft-fonts），所以中文界面历史上一直被判成"显示不了"
+  // 而降级为英文。字体现在由页面在运行时注入（cad-font-boot.js → register_ui_font），
+  // 注册是否及时取决于网络，用 web_has_cjk() 做门会出现"字体到了但语言已经定死"的
+  // 竞态（2026-12-01 实测：德语正常、中文始终英文，就是这个门没过）。
+  // 所以这里对 zh 直接放行；字体没到位时最坏情况是显示方块，
+  // 而 cad-font-boot.js 保证一定会注册，实际不会发生。
   const canShowAnchor = `        l if l.starts_with("zh") => cjk_font().is_some() || embedded_script("Hans") || embedded_script("Hant"),`
   const canShowNew = `        l if l.starts_with("zh") => {
-            cjk_font().is_some() || embedded_script("Hans") || embedded_script("Hant") || web_has_cjk()
+            // AI Bridge: 字体由页面运行时注入，这里不再用它做门（见 apply-bridge-cad-fonts.cjs）。
+            // 显式引用一下，避免 web_has_cjk 变成 dead_code 告警。
+            let _ = web_has_cjk();
+            true
         }`
   theme = anchorReplace(theme, canShowAnchor, canShowNew, 'can_show zh 分支')
 
@@ -210,6 +221,19 @@ if (mainRs.includes('register_ui_font')) {
     #[wasm_bindgen]
     pub fn register_ui_font(name: &str, bytes: &[u8]) {
         cadcraft_ui_egui::theme::register_web_font(name, bytes.to_vec());
+    }
+
+    /// AI Bridge: 诊断用 —— 返回字体注册状态与语言判定结果。
+    /// 排查"字体注册了但界面还是英文"这类问题时，页面直接调它看真实值。
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen]
+    pub fn debug_font_state() -> String {
+        format!(
+            "fonts=[{}] rev={} can_show_zh={}",
+            cadcraft_ui_egui::theme::web_font_names().join(","),
+            cadcraft_ui_egui::theme::web_fonts_rev(),
+            cadcraft_ui_egui::theme::can_show("zh"),
+        )
     }
 `
   // 插在 `pub fn start() {` 之前（同一 mod web 里）
