@@ -119,8 +119,11 @@ const globalsBlock = `
 // AI Command Bridge: JS → engine command execution
 // ============================================================
 
-/// Pending command pushed by JS, polled by WebShell::logic() each frame.
-type PendingCommand = (String, Value, Arc<AtomicBool>, Arc<Mutex<Option<Result<Value, String>>>>);
+// Pending command pushed by JS, polled by WebShell::logic() each frame.
+// The WakerSlot holds the async future's waker so the consumer can wake it
+// after running the command (see execute_command for why this is required).
+type WakerSlot = Arc<Mutex<Option<std::task::Waker>>>;
+type PendingCommand = (String, Value, Arc<AtomicBool>, Arc<Mutex<Option<Result<Value, String>>>>, WakerSlot);
 
 static COMMAND_QUEUE: Mutex<Vec<PendingCommand>> = Mutex::new(Vec::new());
 static REPAINT: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
@@ -142,12 +145,14 @@ pub async fn execute_command(id: &str, params_json: &str) -> Result<String, Stri
 
     let done = Arc::new(AtomicBool::new(false));
     let result = Arc::new(Mutex::new(None));
+    let waker_slot: WakerSlot = Arc::new(Mutex::new(None));
 
     COMMAND_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push((
         id.to_string(),
         params,
         done.clone(),
         result.clone(),
+        waker_slot.clone(),
     ));
 
     // Wake the eframe loop. It only runs WebShell::logic() (which drains the
@@ -160,20 +165,32 @@ pub async fn execute_command(id: &str, params_json: &str) -> Result<String, Stri
         cb();
     }
 
-    // Poll the AtomicBool until the eframe loop sets it.
-    poll_fn(|_cx: &mut Context<'_>| {
+    // Poll until the eframe loop sets done.
+    //
+    // ⚠️ 这里必须把 waker 交出去。wasm 是单线程 executor，Poll::Pending 之后
+    // 没有任何机制会自动重新 poll 这个 future —— 如果不保存 waker，future 就永久
+    // pending（历史上就是这样：桥只能 fire-and-forget，"命令受理了"和"命令生效了"
+    // 对不上，agent 无法确认改图结果）。
+    //
+    // 做法：pending 时把当前 waker 存进本命令自己的 waker_slot；消费端
+    // （WebShell::logic()）done.store(true) 之后取出来 wake()，
+    // executor 就会再 poll 一次，这次 done 为真，future 返回结果。
+    poll_fn(|cx: &mut Context<'_>| {
         if done.load(Ordering::Relaxed) {
-            let r = result
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .unwrap_or(Err("command produced no result".into()));
-            Poll::Ready(r.map(|v| v.to_string()))
+            Poll::Ready(())
         } else {
+            *waker_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
             Poll::Pending
         }
     })
-    .await
+    .await;
+
+    result
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or(Err("command produced no result".into()))
+        .map(|v| v.to_string())
 }
 
 /// Trigger a UI repaint so eframe re-render the canvas.
@@ -216,10 +233,23 @@ const queueProcessing = `        // AI Bridge: process queued commands from JS
                 let mut queue = COMMAND_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *queue)
             };
-            for (id, params, done, result) in commands {
+            let mut woken = false;
+            for (id, params, done, result, waker_slot) in commands {
                 let r = self.app.session.execute(&id, params).map_err(|e| e.to_string());
                 *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                 done.store(true, Ordering::Relaxed);
+                // Wake the awaiting execute_command() future so it observes the
+                // result instead of staying pending forever (wasm is single-threaded,
+                // nothing else will re-poll it).
+                if let Some(w) = waker_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    w.wake();
+                    woken = true;
+                }
+            }
+            // The woken future resolves inside this same frame; request a repaint
+            // so the UI reflects the command's visual effect.
+            if woken {
+                ctx.request_repaint();
             }
         }
 `;
