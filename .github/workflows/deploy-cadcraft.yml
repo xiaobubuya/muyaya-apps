@@ -179,6 +179,27 @@ jobs:
           # 整体复制产物目录（含 snippets/ 子目录 —— 漏了会线上 404 卡在 Loading）
           cp -a "$GITHUB_WORKSPACE/$WASM_DIR"/. cadcraft/
 
+          # ── index.html：用定制模板替换 Trunk 原版 ─────────────────────────
+          # Trunk 每构建一次就重新生成 index.html，会覆盖掉我们加的：
+          #   · 加载进度条（46MB wasm，用户需要看到还要等多久）
+          #   · 浏览器缓存检测（"从浏览器缓存读取"文案，避免误以为在下载）
+          #   · cad-font-boot.js 引导脚本（中文界面）
+          # 所以这里用 templates/cadcraft-index.template.html 重建，只填两个哈希文件名。
+          if [ -f templates/cadcraft-index.template.html ]; then
+            WASM_NAME=$(basename "$(ls cadcraft/cadcraft-web-*_bg.wasm | head -1)")
+            JS_NAME=$(basename "$(ls cadcraft/cadcraft-web-*.js | head -1)")
+            echo "  模板替换: wasm=$WASM_NAME js=$JS_NAME"
+            sed -e "s/__WASM_FILE__/$WASM_NAME/g" -e "s/__JS_FILE__/$JS_NAME/g" \
+              templates/cadcraft-index.template.html > cadcraft/index.html
+            grep -q 'cc_progress_text' cadcraft/index.html \
+              || { echo "::error::index.html 缺进度条（模板替换失败）"; exit 1; }
+            grep -q "$WASM_NAME" cadcraft/index.html \
+              || { echo "::error::index.html 里没有 wasm 文件名"; exit 1; }
+            echo "ok: index.html 已用模板重建（进度条 + 缓存检测 + 字体引导）"
+          else
+            echo "::warning::templates/cadcraft-index.template.html 不存在，沿用 Trunk 原版 index.html（无进度条）"
+          fi
+
           # 界面中文字体引导脚本（配合 apply-bridge-cad-fonts.cjs 的 register_ui_font 导出）。
           # 没有它 CADCraft 界面永远是英文：上游 install_fonts 的 wasm 分支不读系统字体，
           # can_show(\"zh\") 为 false，语言被降级成 en。
