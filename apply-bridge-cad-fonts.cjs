@@ -1,0 +1,171 @@
+#!/usr/bin/env node
+/**
+ * apply-bridge-cad-fonts.cjs — 给 CADCraft 的 Web 构建加「运行时字体注入」能力。
+ *
+ * 为什么需要：
+ *   CADCraft 的中文界面依赖 CJK 字体，而 `crates/ui-egui/src/theme.rs` 的
+ *   `install_fonts()` 把所有系统字体查找都写在 `#[cfg(not(target_arch = "wasm32"))]`
+ *   里 —— wasm 构建只会用编译期嵌入的 craft-fonts（当前构建没有嵌 CJK）。
+ *   于是 `can_show("zh")` 返回 false，`app.language()` 自动退回 "en"，
+ *   用户在 CAD 页面看不到中文。
+ *
+ *   上游对此的官方说明是 "Fonts paths are not available on the web; pass `data`"，
+ *   但并没有提供 JS 侧传 data 的入口。本补丁补上那个入口。
+ *
+ * 做的事（三处）：
+ *   1. theme.rs：加一个进程内字体注册表 `WEB_UI_FONTS` + `register_web_font()`；
+ *      `install_fonts()` 的 wasm 分支把这些字体挂进 egui 字体链；
+ *      `can_show()` 对 zh 也认注册过的字体（否则界面仍被降级成英文）。
+ *   2. main.rs：导出 `#[wasm_bindgen] register_ui_font(name, bytes)`，
+ *      让页面能在 start() 前后把字体字节递给引擎。
+ *   3. 不改 index.html —— 字体由 deploy 出的页面脚本调用（见 muyaya-apps 的
+ *      deploy-cadcraft.yml 里注入的那段）。
+ *
+ * 幂等：已打过补丁（检测到 WEB_UI_FONTS）就跳过，可安全重跑。
+ *
+ * 用法：node apply-bridge-cad-fonts.cjs          # 在 CADCraft 源码根目录执行
+ */
+'use strict'
+
+const fs = require('fs')
+const path = require('path')
+
+function fatal(msg) {
+  console.error(`❌ ${msg}`)
+  process.exit(1)
+}
+
+function anchorReplace(code, anchor, insert, label) {
+  const idx = code.indexOf(anchor)
+  if (idx === -1) fatal(`anchor "${truncate(anchor)}" 未找到（${label}）`)
+  if (code.indexOf(anchor, idx + 1) !== -1) fatal(`anchor "${truncate(anchor)}" 不唯一（${label}）`)
+  return code.slice(0, idx) + insert + code.slice(idx + anchor.length)
+}
+
+function truncate(s, n = 70) {
+  return s.length > n ? s.slice(0, n) + '…' : s
+}
+
+const themePath = path.join('crates', 'ui-egui', 'src', 'theme.rs')
+const mainPath = path.join('apps', 'cadcraft-web', 'src', 'main.rs')
+
+for (const p of [themePath, mainPath]) {
+  if (!fs.existsSync(p)) fatal(`找不到 ${p}（请在 CADCraft 源码根目录运行本脚本）`)
+}
+
+// ── 1. theme.rs ────────────────────────────────────────────────────────────
+let theme = fs.readFileSync(themePath, 'utf8')
+
+if (theme.includes('WEB_UI_FONTS')) {
+  console.log('  ↳ theme.rs 已包含 WEB_UI_FONTS，跳过')
+} else {
+  // 1a0. 确保 Mutex 已导入（注册表要用）
+  if (!/use std::sync::(\{[^}]*\bMutex\b|Mutex)/.test(theme)) {
+    // 没有就补一条独立 use（放在第一条 use 之后，避免插进注释中间）
+    const firstUseM = theme.match(/^use .*$/m)
+    if (!firstUseM) fatal('theme.rs 里找不到任何 use 语句')
+    const at = theme.indexOf(firstUseM[0]) + firstUseM[0].length
+    theme = theme.slice(0, at) + '\nuse std::sync::Mutex;' + theme.slice(at)
+    console.log('  ↳ theme.rs: 已补 use std::sync::Mutex')
+  }
+
+  // 1a. 在 install_fonts 之前插入注册表 + 注册函数
+  const fontsAnchor = 'pub fn install_fonts(ctx: &egui::Context, language: &str) {'
+  const registry = `// ── AI Bridge: 运行时注入的界面字体（Web 构建用）─────────────────────────
+// web 构建没有系统字体，install_fonts 的系统字体路径全在
+// #[cfg(not(target_arch = "wasm32"))] 里，所以中文界面会被 can_show 降级成英文。
+// 页面脚本通过 main.rs 导出的 register_ui_font() 把字体字节送进来，存在这里，
+// install_fonts 的 wasm 分支再把它们挂到 egui 的字体链上。
+static WEB_UI_FONTS: Mutex<Vec<(String, std::sync::Arc<[u8]>)>> = Mutex::new(Vec::new());
+
+/// 注册一份界面字体字节（Web 构建）。同一 name 重复注册会覆盖。
+/// 字体变更后需要让 egui 重建字体：调用方负责触发重绘（resize/request_repaint）。
+pub fn register_web_font(name: &str, bytes: Vec<u8>) {
+    let arc: std::sync::Arc<[u8]> = bytes.into();
+    let mut fonts = WEB_UI_FONTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = fonts.iter_mut().find(|(n, _)| n == name) {
+        slot.1 = arc;
+    } else {
+        fonts.push((name.to_string(), arc));
+    }
+}
+
+/// 当前已注册的界面字体名（调试/测试用）。
+pub fn web_font_names() -> Vec<String> {
+    WEB_UI_FONTS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(n, _)| n.clone()).collect()
+}
+
+/// 是否有可承载 CJK 的注册字体。can_show 用它放行中文界面。
+fn web_has_cjk() -> bool {
+    !WEB_UI_FONTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+`
+  theme = anchorReplace(theme, fontsAnchor, registry + fontsAnchor, 'install_fonts 前置')
+
+  // 1b. install_fonts 里，在 added.extend(embedded_ui_faces ...) 之后加 wasm 分支的注册字体
+  const embeddedAnchor = `    let embedded: Vec<_> = cadcraft_fonts::CRAFT_FONTS.iter().collect();`
+  const webFontsBlock = `    // AI Bridge: 页面注入的界面字体（Web 构建的中文界面靠它）。
+    // 放在 embedded 之前收集，后面统一 push 到字体链尾部当兜底。
+    #[cfg(target_arch = "wasm32")]
+    {
+        let registered: Vec<(String, std::sync::Arc<[u8]>)> = {
+            let fonts = WEB_UI_FONTS.lock().unwrap_or_else(|e| e.into_inner());
+            fonts.iter().map(|(n, b)| (format!("web-{n}"), b.clone())).collect()
+        };
+        added.extend(
+            registered
+                .into_iter()
+                .map(|(name, bytes)| (name, std::sync::Arc::new(egui::FontData::from_owned(bytes.to_vec())))),
+        );
+    }
+` + embeddedAnchor
+  theme = anchorReplace(theme, embeddedAnchor, webFontsBlock, 'embedded_ui_faces 前置')
+
+  // 1c. can_show：zh 也认注册字体
+  const canShowAnchor = `        l if l.starts_with("zh") => cjk_font().is_some() || embedded_script("Hans") || embedded_script("Hant"),`
+  const canShowNew = `        l if l.starts_with("zh") => {
+            cjk_font().is_some() || embedded_script("Hans") || embedded_script("Hant") || web_has_cjk()
+        }`
+  theme = anchorReplace(theme, canShowAnchor, canShowNew, 'can_show zh 分支')
+
+  fs.writeFileSync(themePath, theme)
+  console.log('  ↳ theme.rs: 已加 WEB_UI_FONTS 注册表 + wasm 字体链 + can_show 放行')
+}
+
+// ── 2. main.rs：导出 wasm_bindgen 接口 ────────────────────────────────────
+let mainRs = fs.readFileSync(mainPath, 'utf8')
+
+if (mainRs.includes('register_ui_font')) {
+  console.log('  ↳ main.rs 已包含 register_ui_font，跳过')
+} else {
+  // 找 wasm_bindgen 的 use，没有就加。
+  // 注意：本文件的 use 都在 `mod web { ... }` 内部（带 4 空格缩进），
+  // 所以要插在 `mod web {` 之后的第一条 use 之前，而不是文件顶部的空行里。
+  if (!mainRs.includes('use wasm_bindgen::prelude::wasm_bindgen')) {
+    const modWebIdx = mainRs.indexOf('mod web {')
+    if (modWebIdx === -1) fatal('main.rs 里找不到 `mod web {`')
+    const firstUseRel = mainRs.slice(modWebIdx).indexOf('    use ')
+    if (firstUseRel === -1) fatal('mod web 里找不到 use 语句')
+    const insertAt = modWebIdx + firstUseRel
+    mainRs = mainRs.slice(0, insertAt) + '    use wasm_bindgen::prelude::wasm_bindgen;\n' + mainRs.slice(insertAt)
+    console.log('  ↳ main.rs: 已加 wasm_bindgen import')
+  }
+
+  // 注意缩进：这段插在 `mod web { ... }` 内部，所有行都要 4 空格缩进。
+  const exportFn = `    /// AI Bridge: 页面把界面字体字节递进来（Web 构建没有系统字体）。
+    /// 调用后需要触发一次字体重建 —— 页面在 start() 之前调用即可。
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen]
+    pub fn register_ui_font(name: &str, bytes: &[u8]) {
+        cadcraft_ui_egui::theme::register_web_font(name, bytes.to_vec());
+    }
+`
+  // 插在 `pub fn start() {` 之前（同一 mod web 里）
+  const startAnchor = '    pub fn start() {'
+  mainRs = anchorReplace(mainRs, startAnchor, exportFn + '\n' + startAnchor, 'main.rs start 前置')
+  fs.writeFileSync(mainPath, mainRs)
+  console.log('  ↳ main.rs: 已导出 register_ui_font()')
+}
+
+console.log('✅ CADCraft 字体注入补丁已应用')
