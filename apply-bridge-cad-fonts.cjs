@@ -77,6 +77,9 @@ if (theme.includes('WEB_UI_FONTS')) {
 // 页面脚本通过 main.rs 导出的 register_ui_font() 把字体字节送进来，存在这里，
 // install_fonts 的 wasm 分支再把它们挂到 egui 的字体链上。
 static WEB_UI_FONTS: Mutex<Vec<(String, std::sync::Arc<[u8]>)>> = Mutex::new(Vec::new());
+/// 每注册一次 +1。UI 用它判断"字体集合变过了，需要重装字体链"——
+/// 页面在 init() 之后才 register 也来得及，下一帧会自动重装。
+static WEB_FONTS_REV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// 注册一份界面字体字节（Web 构建）。同一 name 重复注册会覆盖。
 /// 字体变更后需要让 egui 重建字体：调用方负责触发重绘（resize/request_repaint）。
@@ -88,6 +91,12 @@ pub fn register_web_font(name: &str, bytes: Vec<u8>) {
     } else {
         fonts.push((name.to_string(), arc));
     }
+    WEB_FONTS_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 字体注册版本号。UI 每帧对比，变了就重装字体链（页面晚注册也生效）。
+pub fn web_fonts_rev() -> u32 {
+    WEB_FONTS_REV.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 当前已注册的界面字体名（调试/测试用）。
@@ -131,6 +140,48 @@ fn web_has_cjk() -> bool {
 
   fs.writeFileSync(themePath, theme)
   console.log('  ↳ theme.rs: 已加 WEB_UI_FONTS 注册表 + wasm 字体链 + can_show 放行')
+}
+
+// ── 1d. lib.rs：字体注册版本变了就重装字体链 ────────────────────────────
+// 为什么需要：页面是在 init() 返回之后才 register_ui_font()，那时首帧可能已经画过、
+// install_fonts 也跑过了。只靠 fonts_language 对比不会重装，字体就永远挂不上。
+const libPath = path.join('crates', 'ui-egui', 'src', 'lib.rs')
+if (fs.existsSync(libPath)) {
+  let lib = fs.readFileSync(libPath, 'utf8')
+  if (lib.includes('web_fonts_rev')) {
+    console.log('  ↳ lib.rs 已含 web_fonts_rev，跳过')
+  } else {
+    // 字段
+    const fieldAnchor = '    fonts_language: Option<&\'static str>,'
+    if (lib.includes(fieldAnchor)) {
+      lib = lib.replace(fieldAnchor, fieldAnchor + '\n    /// AI Bridge: 上次装字体时的注册版本（页面晚注册字体时触发重装）。\n    fonts_rev: u32,')
+    } else {
+      fatal('lib.rs 里找不到 fonts_language 字段')
+    }
+    // 初始化
+    const initAnchor = '            fonts_language: None,'
+    if (!lib.includes(initAnchor)) fatal('lib.rs 里找不到 fonts_language: None 初始化')
+    lib = lib.replace(initAnchor, initAnchor + '\n            fonts_rev: 0,')
+
+    // 判断条件
+    const condAnchor = `        if self.fonts_language != Some(language) {
+            drawing_fonts::install(ctx);
+            theme::install_fonts(ctx, language);
+            self.fonts_language = Some(language);
+        }`
+    const condNew = `        let web_rev = theme::web_fonts_rev();
+        if self.fonts_language != Some(language) || self.fonts_rev != web_rev {
+            drawing_fonts::install(ctx);
+            theme::install_fonts(ctx, language);
+            self.fonts_language = Some(language);
+            self.fonts_rev = web_rev;
+        }`
+    if (!lib.includes(condAnchor)) fatal('lib.rs 里找不到 fonts_language 判断块')
+    lib = lib.replace(condAnchor, condNew)
+
+    fs.writeFileSync(libPath, lib)
+    console.log('  ↳ lib.rs: 已加 fonts_rev，字体晚注册会触发重装')
+  }
 }
 
 // ── 2. main.rs：导出 wasm_bindgen 接口 ────────────────────────────────────

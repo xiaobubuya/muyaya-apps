@@ -73,6 +73,27 @@ jobs:
             echo "把 apply-bridge-cad.js 提交到 xiaobubuya/muyaya-apps 仓库根目录后重跑即可生效。"
           fi
 
+      - name: Apply UI font injection patch (CADCraft)
+        run: |
+          set -uo pipefail
+          echo "=== Applying CADCraft UI font injection patch ==="
+          # 目的：让页面能在运行时把 CJK 字体字节递给引擎，从而启用中文界面。
+          # 上游 install_fonts() 的系统字体查找全在 #[cfg(not(wasm32))] 里，
+          # wasm 构建只能用编译期嵌入的 craft-fonts，没嵌 CJK 时中文界面会被
+          # can_show() 降级成英文。本补丁加一个 wasm 可调用的注册入口。
+          if [ -f deploy-repo/apply-bridge-cad-fonts.cjs ]; then
+            node deploy-repo/apply-bridge-cad-fonts.cjs
+            echo ""
+            echo "=== Verifying font patch ==="
+            grep -q "WEB_UI_FONTS" crates/ui-egui/src/theme.rs \
+              || { echo "::error::theme.rs 缺 WEB_UI_FONTS —— 字体补丁未生效"; exit 1; }
+            grep -q "register_ui_font" apps/cadcraft-web/src/main.rs \
+              || { echo "::error::main.rs 缺 register_ui_font 导出 —— 字体补丁未生效"; exit 1; }
+            echo "ok: WEB_UI_FONTS + register_ui_font 都在"
+          else
+            echo "::warning::deploy-repo/apply-bridge-cad-fonts.cjs 不存在，跳过字体注入补丁（界面保持英文）"
+          fi
+
       - name: Build WASM with Trunk
         working-directory: apps/cadcraft-web
         run: |
@@ -157,6 +178,18 @@ jobs:
 
           # 整体复制产物目录（含 snippets/ 子目录 —— 漏了会线上 404 卡在 Loading）
           cp -a "$GITHUB_WORKSPACE/$WASM_DIR"/. cadcraft/
+
+          # 界面中文字体引导脚本（配合 apply-bridge-cad-fonts.cjs 的 register_ui_font 导出）。
+          # 没有它 CADCraft 界面永远是英文：上游 install_fonts 的 wasm 分支不读系统字体，
+          # can_show(\"zh\") 为 false，语言被降级成 en。
+          cp deploy-repo/cad-font-boot.js cadcraft/cad-font-boot.js
+          # 注入到 index.html 的 </body> 之前（Trunk 产物没有这段，幂等插入）
+          if ! grep -q 'cad-font-boot.js' cadcraft/index.html; then
+            sed -i 's#</body>#<script src="cad-font-boot.js"></script>\n</body>#' cadcraft/index.html
+          fi
+          grep -q 'cad-font-boot.js' cadcraft/index.html \
+            || { echo "::error::cad-font-boot.js 未注入 index.html"; exit 1; }
+          echo "ok: cad-font-boot.js 已就位并注入"
 
           echo "=== Deployed files ==="
           ls -la cadcraft/
