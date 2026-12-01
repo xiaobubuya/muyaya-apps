@@ -182,7 +182,10 @@ jobs:
           # 界面中文字体引导脚本（配合 apply-bridge-cad-fonts.cjs 的 register_ui_font 导出）。
           # 没有它 CADCraft 界面永远是英文：上游 install_fonts 的 wasm 分支不读系统字体，
           # can_show(\"zh\") 为 false，语言被降级成 en。
-          cp deploy-repo/cad-font-boot.js cadcraft/cad-font-boot.js
+          # 注意 cwd：上面已经 `cd ../deploy-repo`，当前目录就是 deploy 仓根，
+          # 所以直接取 cad-font-boot.js（不是 deploy-repo/cad-font-boot.js——
+          # 2026-12-01 run#2 就是栽在这个多余的前缀上）。
+          cp cad-font-boot.js cadcraft/cad-font-boot.js
           # 注入到 index.html 的 </body> 之前（Trunk 产物没有这段，幂等插入）
           if ! grep -q 'cad-font-boot.js' cadcraft/index.html; then
             sed -i 's#</body>#<script src="cad-font-boot.js"></script>\n</body>#' cadcraft/index.html
