@@ -12,10 +12,10 @@
 # 手改 = 把校验变成摆设。
 # 上游 v0.16.0 的 wasm 只有 98,880 字节；自建构建 26,445,909 字节。
 # 低于这个下限就说明被上游包覆盖了。
-wasm_file=photocraft-web-cefb52d52174307_bg.wasm
-wasm_sha256=db35ed3dfd572b45eed8dcbdea4fc73ce25094a39e04082441e810620ecef2a3
-js_file=photocraft-web-59aac2db746a6487.js
-js_sha256=774acf08dddb814b65507f0e9ce3649c6e6d3b22db00dd2dfe04dfad33350f09
+wasm_file=photocraft-web-84e200f2ac6bc859_bg.wasm
+wasm_sha256=bc552bacf4c9a7d4812053c1ce596aa5447c3503d81ff116a8a51727c64f896f
+js_file=photocraft-web-920a182435212d62.js
+js_sha256=6d4e9598a0b8cc95a249dd71f8658bffb1077f2b9fea479f3437ad2df58ea7d7
 widget_sha256=e8be9d9bb7d78d8d01301d35ae8067d33dca4fb32d556f03cd32bc868e58ea73
 bridge_symbols=execute_command has_session request_repaint
 min_wasm_bytes=1048576
