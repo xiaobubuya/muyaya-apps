@@ -123,10 +123,64 @@
    * 依赖 wasm 侧的 waker 修复（execute_command 现在会真的 resolve 并带回结果）。
    * 老 wasm 上会超时，此时返回 null，调用方按"无状态"处理，不影响原有流程。
    */
-  async function inspectDocumentState(timeoutMs) {
+  async function inspectDocumentState() {
     if (!hasPhotoCraftAIBridge() || !window.has_session()) return null;
-    const LIMIT = timeoutMs || 4000;
 
+    // 首选：同步读引擎每帧推上来的快照（inspect_state 导出）。
+    // 这条路径不排队、不 await、不碰 waker —— wasm 上最可靠。
+    try {
+      if (typeof window.inspect_state === 'function') {
+        const raw = window.inspect_state();
+        if (raw && typeof raw === 'string' && raw.length > 2) {
+          const parsed = JSON.parse(raw);
+          return normalizeState(parsed);
+        }
+      }
+    } catch (e) {
+      console.warn('[AI Widget] inspect_state 读取失败:', e && e.message);
+    }
+
+    // 兜底：老 wasm 没有 inspect_state，退回异步命令（可能拿不到结果）
+    return await inspectViaCommands();
+  }
+
+  /** 把引擎快照规整成前端统一格式 */
+  function normalizeState(parsed) {
+    try {
+      const out = {};
+      const L = parsed.layers;
+      if (L) {
+        const arr = Array.isArray(L) ? L : (L.layers || []);
+        out.layerCount = arr.length;
+        out.activeLayer = L && L.activeLayer !== undefined ? L.activeLayer : null;
+        out.layers = arr.slice(0, 40).map(function (x) {
+          const o = { name: x.name, kind: x.kind };
+          if (x.visible === false) o.hidden = true;
+          if (x.hasMask || x.mask) o.hasMask = true;
+          if (x.selected) o.selected = true;
+          if (x.active) o.active = true;
+          if (x.parent) o.parent = x.parent;
+          return o;
+        });
+        if (arr.length > 40) out.layersTruncated = arr.length - 40;
+      }
+      if (parsed.document) out.document = parsed.document;
+      out.hasSelection = !!parsed.selection;
+      if (parsed.selection) {
+        const n = parsed.selection.subpaths;
+        if (typeof n === 'number') out.selectionSubpaths = n;
+      }
+      // 一个都没有说明文档还没开
+      if (out.layerCount === undefined && !out.document) return null;
+      return out;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** 兜底路径：用 execute_command 逐条读（老 wasm 或 inspect_state 不可用时） */
+  async function inspectViaCommands() {
+    const LIMIT = 4000;
     async function readCmd(command, params) {
       try {
         const raw = await Promise.race([
@@ -134,7 +188,7 @@
           new Promise(function (_, rej) { setTimeout(function () { rej(new Error('__timeout__')); }, LIMIT); }),
         ]);
         let v = raw;
-        if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { /* 非 JSON 原样返回 */ } }
+        if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { /* 非 JSON 原样 */ } }
         return { ok: true, data: v };
       } catch (e) {
         return { ok: false, error: e && e.message ? e.message : String(e) };
@@ -142,48 +196,18 @@
     }
 
     try {
-      // 三个读取并发；单个失败不算整体失败（无选区时 select.toWorkPath 必然失败）
       const [docR, layersR, selR] = await Promise.all([
         readCmd('document.inspect', {}),
         readCmd('layer.list', { flat: true }),
         readCmd('select.toWorkPath', { tolerance: 2 }),
       ]);
-      if (!docR.ok && !layersR.ok) return null;   // 老 wasm：两个都超时，放弃
-
-      const out = {};
-
-      if (docR.ok && docR.data) {
-        out.document = docR.data;
-      }
-
-      if (layersR.ok && layersR.data) {
-        const arr = Array.isArray(layersR.data) ? layersR.data : (layersR.data.layers || []);
-        out.layerCount = arr.length;
-        out.activeLayer = layersR.data && layersR.data.activeLayer !== undefined ? layersR.data.activeLayer : null;
-        // 只保留决策需要的字段，别把整棵树塞给模型
-        out.layers = arr.slice(0, 40).map(function (L) {
-          const o = { name: L.name, kind: L.kind };
-          if (L.visible === false) o.hidden = true;
-          if (L.hasMask || L.mask) o.hasMask = true;
-          if (L.selected) o.selected = true;
-          if (L.active) o.active = true;
-          if (L.parent) o.parent = L.parent;
-          return o;
-        });
-        if (arr.length > 40) out.layersTruncated = arr.length - 40;
-      }
-
-      // 选区：成功就是有选区，失败通常是"没有选区"
-      out.hasSelection = !!(selR.ok && selR.data);
-      if (out.hasSelection && selR.data) {
-        const d = selR.data;
-        const n = d.subpaths || (d.path && d.path.subpaths);
-        if (typeof n === 'number') out.selectionSubpaths = n;
-      }
-
-      return out;
+      if (!docR.ok && !layersR.ok) return null;
+      return normalizeState({
+        document: docR.ok ? docR.data : null,
+        layers: layersR.ok ? layersR.data : null,
+        selection: selR.ok ? selR.data : null,
+      });
     } catch (e) {
-      console.warn('[AI Widget] inspect 失败:', e && e.message);
       return null;
     }
   }

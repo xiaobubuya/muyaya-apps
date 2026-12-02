@@ -100,7 +100,8 @@ const importRe = /use std::sync::\{Arc, Mutex[^;]*;[\r\n]+/;
 if (!importRe.test(code)) {
   fatal('web.rs import anchor "use std::sync::{Arc, Mutex...};" not found');
 }
-const newImports = `use std::task::{Context, Poll};
+const newImports = `use std::sync::atomic::AtomicU32;
+use std::task::{Context, Poll};
 use futures_util::future::poll_fn;
 use serde_json::Value;
 use wasm_bindgen::prelude::wasm_bindgen;`;
@@ -126,6 +127,17 @@ type WakerSlot = Arc<Mutex<Option<std::task::Waker>>>;
 type PendingCommand = (String, Value, Arc<AtomicBool>, Arc<Mutex<Option<Result<Value, String>>>>, WakerSlot);
 
 static COMMAND_QUEUE: Mutex<Vec<PendingCommand>> = Mutex::new(Vec::new());
+
+// ── AI Bridge: 文档状态快照 ──
+//
+// 为什么不用 execute_command 读状态：那条路要排进队列、等下一帧 logic() 消费、
+// 再靠 waker 唤醒 await 的 future。实测在 wasm 上这条异步链不稳定
+// （wake 时会踩到 std::time panic，一 panic 整个 async 机制就废了，
+//  之后所有命令都超时）。
+//
+// 改成"推"模式：logic() 每帧把文档状态写进这个全局字符串，JS 侧同步读，
+// 零异步、零等待、零 waker。读不到就是上一帧的快照，对状态展示完全够用。
+static STATE_SNAPSHOT: Mutex<String> = Mutex::new(String::new());
 static REPAINT: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 static SESSION_READY: AtomicBool = AtomicBool::new(false);
 
@@ -133,6 +145,17 @@ static SESSION_READY: AtomicBool = AtomicBool::new(false);
 #[wasm_bindgen]
 pub fn has_session() -> bool {
     SESSION_READY.load(Ordering::Relaxed)
+}
+
+/// AI Bridge: 同步读取文档状态快照（JSON 字符串）。
+///
+/// 由 WebShell::logic() 每帧刷新，这里只是把最近一次的快照交出去。
+/// 同步调用，不会排队、不会 await、不会触发 waker。
+/// 文档还没打开时返回空串。
+#[wasm_bindgen]
+pub fn inspect_state() -> String {
+    let s = STATE_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    s.clone()
 }
 
 /// Execute a PhotoCraft command from JavaScript.
@@ -241,15 +264,55 @@ const queueProcessing = `        // AI Bridge: process queued commands from JS
                 // Wake the awaiting execute_command() future so it observes the
                 // result instead of staying pending forever (wasm is single-threaded,
                 // nothing else will re-poll it).
-                if let Some(w) = waker_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    w.wake();
-                    woken = true;
+                // 用 wake_by_ref() 而不是 wake()。
+                //
+                // wake() 会消费 waker（内部 take + drop），而 wasm 下某些 Waker 实现的
+                // drop 会走到 std::time 路径 —— 实测 panic:
+                //   "time not implemented on this platform"
+                // 一旦 panic，整个 wasm 实例的 async 机制就失效：has_session 这类
+                // 同步函数还能用，但所有 async 命令（layer.list / document.inspect /
+                // 甚至 file.new）全部超时，界面看起来"命令发出去了但没反应"。
+                //
+                // wake_by_ref() 只借用不消费，完全避开 drop 路径。槽位不清空也没关系：
+                // 被唤醒的 future 会重新 poll，poll 里会用新的 waker 覆盖旧值。
+                {
+                    let slot = waker_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(w) = slot.as_ref() {
+                        w.wake_by_ref();
+                        woken = true;
+                    }
                 }
             }
             // The woken future resolves inside this same frame; request a repaint
             // so the UI reflects the command's visual effect.
             if woken {
                 ctx.request_repaint();
+            }
+        }
+
+        // AI Bridge: 刷新文档状态快照（供 JS 同步读取）
+        //
+        // 每帧读三个命令会拖慢渲染，改成每 12 帧（约 0.2 秒）刷新一次。
+        // 状态展示对实时性要求不高，0.2 秒延迟完全够用。
+        //
+        // 注意：这里用 session.execute 直接同步执行，不排队、不等帧、不碰 waker。
+        // 之前靠 execute_command 读状态的方案在 wasm 上会踩 std::time panic。
+        {
+            static SNAPSHOT_TICK: AtomicU32 = AtomicU32::new(0);
+            let tick = SNAPSHOT_TICK.fetch_add(1, Ordering::Relaxed);
+            if tick % 12 == 0 {
+                let mut parts: Vec<String> = Vec::new();
+                if let Ok(v) = self.app.session.execute("layer.list", serde_json::json!({"flat": true})) {
+                    parts.push(format!("\"layers\":{}", v));
+                }
+                if let Ok(v) = self.app.session.execute("select.toWorkPath", serde_json::json!({"tolerance": 2})) {
+                    parts.push(format!("\"selection\":{}", v));
+                }
+                if let Ok(v) = self.app.session.execute("document.inspect", serde_json::json!({})) {
+                    parts.push(format!("\"document\":{}", v));
+                }
+                let snap = if parts.is_empty() { String::new() } else { format!("{{{}}}", parts.join(",")) };
+                *STATE_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = snap;
             }
         }
 `;
