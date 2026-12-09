@@ -1598,6 +1598,46 @@
     } catch (e) { return null; }
   }
 
+  // ── SSE 流式解析（B1：进度 + 每步文本 + result），失败由调用方回退一次性 POST ──
+  async function parseViaStream(payload, onStatus) {
+    await baseReady;
+    const res = await fetch(API_BASE + '/api/parse/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok || !res.body || !res.body.getReader) throw new Error('stream HTTP ' + res.status);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let result = null;
+    let deltaText = '';
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) break;
+      buf += dec.decode(r.value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const frame = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        let ev = 'message';
+        let data = '';
+        frame.split('\n').forEach(function (line) {
+          if (line.indexOf('event:') === 0) ev = line.slice(6).trim();
+          else if (line.indexOf('data:') === 0) data += line.slice(5).trim();
+        });
+        if (!data) continue;
+        let obj; try { obj = JSON.parse(data); } catch (e) { continue; }
+        if (ev === 'status') { if (onStatus) onStatus(obj.text || ''); }
+        else if (ev === 'delta') { deltaText += (obj.text || ''); if (onStatus) onStatus(deltaText); }
+        else if (ev === 'result') { result = obj; }
+        else if (ev === 'error') { throw new Error(obj.message || '解析失败'); }
+      }
+    }
+    if (!result) throw new Error('stream 无 result');
+    return result;
+  }
+
   // ── Send (Plan B: parse only, no upload) ──
   async function send() {
     if (isProcessing) return;
@@ -1611,7 +1651,7 @@
 
     try {
       // Plan B: call /api/parse, no image upload needed
-      addMsg('system', '🤖 AI 正在分析指令...');
+      const liveEl = addMsg('system', '🤖 AI 正在分析指令…');
 
       // 文档当前状态：图层/蒙版/选区。用户可能刚 Ctrl+Z 或手改过，
       // 每轮重读才准（AI 不能靠记忆判断"现在是什么样"）。
@@ -1645,14 +1685,20 @@
         }
       }
 
-      await baseReady;
-      const res = await fetch(API_BASE + '/api/parse', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
-        body: JSON.stringify(payload),
-      });
-
-      const data = await res.json();
+      // 优先 SSE 流式（实时进度/文本）；不支持或出错则回退一次性 POST /api/parse。
+      let data;
+      try {
+        data = await parseViaStream(payload, function (t) { if (liveEl) liveEl.textContent = '🤖 ' + t; });
+      } catch (se) {
+        console.warn('[AI Widget] 流式解析失败，回退一次性 POST:', se && se.message);
+        await baseReady;
+        const res = await fetch(API_BASE + '/api/parse', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
+          body: JSON.stringify(payload),
+        });
+        data = await res.json();
+      }
 
       if (data.commands && data.commands.length > 0) {
         activeCommands = data.commands;
