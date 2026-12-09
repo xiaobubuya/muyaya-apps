@@ -692,7 +692,9 @@
       ? document.getElementById('photocraft_canvas')
       : editorType === 'lightcraft'
         ? document.getElementById('lightcraft_canvas')
-        : null;
+        : editorType === 'cadcraft'
+          ? document.getElementById('cadcraft_canvas')
+          : null;
     if (!canvas || !canvas.width || !canvas.height) return null;
 
     const docW = canvas.width;
