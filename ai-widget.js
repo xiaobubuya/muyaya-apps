@@ -1181,6 +1181,26 @@
     try { ws.send(JSON.stringify({ type: 'agent_inspect_result', reqId: msg.reqId, data })); }
     catch (e) { console.warn('[AI Widget] agent_inspect reply failed:', e && e.message); }
   }
+  // agent 主动执行一条引擎命令（act）：立即作用到画布，回引擎结果。
+  async function handleAgentExecute(msg) {
+    var b = (window.wasmBindings && typeof window.wasmBindings === 'object') ? window.wasmBindings : {};
+    var exec = (typeof window.execute_command === 'function') ? window.execute_command
+      : (typeof b.execute_command === 'function' ? b.execute_command : null);
+    var rp = (typeof window.request_repaint === 'function') ? window.request_repaint
+      : (typeof b.request_repaint === 'function' ? b.request_repaint : null);
+    var out = { ok: false };
+    try {
+      if (!exec) throw new Error('引擎 execute_command 不可用');
+      var p = exec(msg.id, JSON.stringify(msg.params || {}));
+      if (p && typeof p.then === 'function') {
+        try { var r = await p; out = { ok: true, result: (typeof r === 'string' ? r : JSON.stringify(r)) }; }
+        catch (e) { out = { ok: true, note: '已下发（结果异步/不 settle）' }; }
+      } else { out = { ok: true }; }
+      if (rp) rp();
+    } catch (e) { out = { ok: false, error: (e && e.message) || 'execute failed' }; }
+    try { ws.send(JSON.stringify({ type: 'agent_execute_result', reqId: msg.reqId, data: out })); }
+    catch (e) { console.warn('[AI Widget] agent_execute reply failed:', e && e.message); }
+  }
 
   // ── WebSocket ──
   async function connectWS() {
@@ -1202,6 +1222,7 @@
       try {
         const msg = JSON.parse(e.data);
         if (msg && msg.type === 'agent_inspect') { handleAgentInspect(msg); return; }
+        if (msg && msg.type === 'agent_execute') { handleAgentExecute(msg); return; }
         handleServerMsg(msg);
       } catch (err) {
         console.error('[AI Widget] Message parse error:', err);
@@ -1655,7 +1676,7 @@
   }
 
   // ── SSE 流式解析（B1：进度 + 每步文本 + result），失败由调用方回退一次性 POST ──
-  async function parseViaStream(payload, onStatus) {
+  async function parseViaStream(payload, onStatus, onDelta) {
     await baseReady;
     const res = await fetch(API_BASE + '/api/parse/stream', {
       method: 'POST',
@@ -1686,17 +1707,8 @@
         let obj; try { obj = JSON.parse(data); } catch (e) { continue; }
         if (ev === 'status') { if (onStatus) onStatus(obj.text || ''); }
         else if (ev === 'delta') {
-          deltaText += (obj.text || '');
-          var disp;
-          // light 走直连 LLM，delta 是原始 JSON 分片：边流边抽 explanation 展示；
-          // 抽到前显示“生成中…”。photo/cad 的 delta 已是后端抽好的干净文本，原样显示。
-          if (deltaText.trim().charAt(0) === '{') {
-            var m = deltaText.match(/"explanation"\s*:\s*"((?:[^"\\]|\\.)*)/);
-            disp = m ? m[1].replace(/\\n/g, ' ').replace(/\\"/g, '"') : '生成中…';
-          } else {
-            disp = deltaText;
-          }
-          if (onStatus) onStatus(disp);
+          // dsh 的过程叙述文本（工具调用间的想法/说明）→ 交给 onDelta 在面板可见展示。
+          if (obj.text && onDelta) onDelta(obj.text);
         }
         else if (ev === 'result') { result = obj; }
         else if (ev === 'error') { throw new Error(obj.message || '解析失败'); }
@@ -1755,8 +1767,14 @@
 
       // 优先 SSE 流式（实时进度/文本）；不支持或出错则回退一次性 POST /api/parse。
       let data;
+      // dsh 过程叙述块：delta 文本追加进去（有内容才显示）。
+      const procEl = addMsg('system', '');
+      procEl.className = 'msg system';
+      procEl.style.cssText = 'white-space:pre-wrap;font-size:12px;color:#9a9a9a;border-left:2px solid rgba(255,255,255,.14);padding:2px 0 2px 8px;display:none';
       try {
-        data = await parseViaStream(payload, function (t) { if (liveEl) liveEl.textContent = '🤖 ' + t; });
+        data = await parseViaStream(payload,
+          function (t) { if (liveEl) liveEl.textContent = '🤖 ' + t; },
+          function (d) { procEl.style.display = ''; procEl.textContent += (procEl.textContent ? '\n' : '') + d; messagesEl.scrollTop = messagesEl.scrollHeight; });
       } catch (se) {
         console.warn('[AI Widget] 流式解析失败，回退一次性 POST:', se && se.message);
         await baseReady;
@@ -1767,6 +1785,7 @@
         });
         data = await res.json();
       }
+      if (procEl && !procEl.textContent) procEl.remove();
 
       if (data.commands && data.commands.length > 0) {
         activeCommands = data.commands;
@@ -1791,6 +1810,10 @@
         } else {
           addMsg('error', '⚠️ 无法应用到当前编辑器，请截图保存参数');
         }
+      } else if (data.explanation) {
+        // agent 可能已通过 execute 工具直接在画布上画好了（commands 为空但有说明）→ 当成功展示。
+        addMsg('bot', '🎯 ' + data.explanation);
+        setTimeout(function () { refreshStateBar(true); }, 700);
       } else {
         addMsg('error', '❌ ' + (data.explanation || '无法解析指令，请尝试更具体的描述'));
       }
