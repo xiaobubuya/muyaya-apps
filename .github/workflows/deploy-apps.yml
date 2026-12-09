@@ -186,8 +186,11 @@ jobs:
             echo "  模板替换: wasm=$WASM_NAME js=$JS_NAME"
             # 重算主 JS 的 SRI（模板用占位符 __JS_INTEGRITY__，避免硬编码失配）
             JS_INTEG=$(openssl dgst -sha384 -binary "photocraft/$JS_NAME" | openssl base64 -A)
-            sed -e "s/__WASM_FILE__/$WASM_NAME/g" -e "s/__JS_FILE__/$JS_NAME/g" -e "s#__JS_INTEGRITY__#$JS_INTEG#g" \
+            WASM_BYTES=$(stat -c %s "photocraft/$WASM_NAME")
+            sed -e "s/__WASM_FILE__/$WASM_NAME/g" -e "s/__JS_FILE__/$JS_NAME/g" -e "s#__JS_INTEGRITY__#$JS_INTEG#g" -e "s/__WASM_BYTES__/$WASM_BYTES/g" \
               templates/photocraft-index.template.html > photocraft/index.html
+            grep -qF "WASM_BYTES = $WASM_BYTES" photocraft/index.html \
+              || { echo '::error::index.html WASM_BYTES 未正确写入'; exit 1; }
             grep -qF "sha384-$JS_INTEG" photocraft/index.html \
               || { echo '::error::index.html 主 JS integrity 未正确写入'; exit 1; }
             grep -q 'pc_progress_text' photocraft/index.html \

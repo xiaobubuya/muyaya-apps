@@ -22,7 +22,7 @@ import init, * as bindings from './__JS_FILE__';
 // init({ module_or_path: URL }) 路径——没有进度，但一定能加载。
 // ---------------------------------------------------------------------------
 const WASM_URL = './__WASM_FILE__';
-const WASM_BYTES = 34841312; // 解压后的大小（线上 .br 只有约 11MB）
+const WASM_BYTES = __WASM_BYTES__; // 解压后的大小（线上 .br 只有约 11MB）
 
 const pcUi = {
   root: document.getElementById('photocraft_loading'),
