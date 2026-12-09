@@ -1527,6 +1527,47 @@
     } catch (e) { return null; }
   }
 
+  // ── CAD 工程图结构化数据（drawing.inspect，比截图小且精确）──
+  // CAD 的"图"底层是实体+几何数据，不是像素。引擎控制通道暴露
+  // window.cadcraft.docInspect() / request('drawing.inspect') → 图纸摘要 + 实体(handle/kind/几何)。
+  // 把它整理成 docStateText 文本喂给 harness（后端按文本注入，不走 photocraft 的图层解析分支）。
+  async function ensureCadDocState() {
+    if (editorType !== 'cadcraft') return null;
+    try {
+      if (window.cadcraft && typeof window.cadcraft.docInspect === 'function')
+        return await window.cadcraft.docInspect({ entities: true, limit: 80 });
+      if (window.cadcraft && typeof window.cadcraft.request === 'function')
+        return await window.cadcraft.request('drawing.inspect', { entities: true, limit: 80 });
+    } catch (e) { return null; }
+    return null;
+  }
+  function cadDocStateText(d) {
+    if (!d) return null;
+    try {
+      var lines = [];
+      var ents = Array.isArray(d) ? d
+        : (d.entities || (d.drawing && d.drawing.entities) || null);
+      var summary = d && (d.summary || d.stats || d.drawing && d.drawing.summary);
+      if (summary) lines.push('图纸摘要: ' + (typeof summary === 'string' ? summary : JSON.stringify(summary)));
+      if (Array.isArray(ents)) {
+        var byKind = {};
+        for (var i = 0; i < ents.length; i++) {
+          var e = ents[i] || {};
+          var k = e.kind || e.type || e.command || '?';
+          byKind[k] = (byKind[k] || 0) + 1;
+        }
+        var counts = Object.keys(byKind).map(function (k) { return k + ':' + byKind[k]; }).join(', ');
+        lines.push('实体总数: ' + ents.length + (counts ? ' （' + counts + '）' : ''));
+        lines.push('实体明细(最多 40 条，含 handle 与几何):');
+        for (var j = 0; j < Math.min(40, ents.length); j++) {
+          lines.push('  - ' + JSON.stringify(ents[j]).slice(0, 220));
+        }
+      }
+      if (!lines.length) return JSON.stringify(d).slice(0, 2000);
+      return lines.join('\n');
+    } catch (e) { return null; }
+  }
+
   // ── Send (Plan B: parse only, no upload) ──
   async function send() {
     if (isProcessing) return;
@@ -1547,7 +1588,10 @@
       const snap = await inspectDocumentState();
       renderStateBar(snap);   // 顺手刷新状态条，让用户看到 AI 的"视野"
       const payload = { message: text, tool: currentTool };
-      if (currentTool === 'cadcraft') { const cc = await ensureCadCommands(); if (cc) payload.commands = cc; }
+      if (currentTool === 'cadcraft') {
+        const cc = await ensureCadCommands(); if (cc) payload.commands = cc;
+        const cdt = cadDocStateText(await ensureCadDocState()); if (cdt) payload.docStateText = cdt;
+      }
       if (snap) {
         payload.docState = snap;
         const desc = describeState(snap);
@@ -1995,7 +2039,10 @@
   async function requestParse(message) {
     await baseReady;
     const payload = { message: message, tool: currentTool };
-    if (currentTool === 'cadcraft') { const cc = await ensureCadCommands(); if (cc) payload.commands = cc; }
+    if (currentTool === 'cadcraft') {
+      const cc = await ensureCadCommands(); if (cc) payload.commands = cc;
+      const cdt = cadDocStateText(await ensureCadDocState()); if (cdt) payload.docStateText = cdt;
+    }
     const shot = grabWorkCanvas(1024);
     if (shot) {
       payload.imageBase64 = shot.dataUrl;
