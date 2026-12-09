@@ -26,6 +26,8 @@
   let API_BASE = TUNNEL_URL;
   // 工作区 token：agent 在 loop 里用它经 WS 定向拉取本浏览器实时状态（observe→act）。
   const WIDGET_TOKEN = 'wt_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  // 会话 id：同一页面内多轮复用同一 dsh 会话 → 保留对话记忆、由 dsh 自行 compact（不设轮次上限）。
+  const CHAT_SESSION = 'cs_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
   let WS_URL = TUNNEL_URL.replace('https:', 'wss:') + '/ws?key=bubu&t=' + WIDGET_TOKEN;
   const API_KEY = 'bubu';
 
@@ -1658,7 +1660,7 @@
     const res = await fetch(API_BASE + '/api/parse/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
-      body: JSON.stringify(Object.assign({}, payload, { token: WIDGET_TOKEN })),
+      body: JSON.stringify(Object.assign({}, payload, { token: WIDGET_TOKEN, sessionId: CHAT_SESSION })),
     });
     if (!res.ok || !res.body || !res.body.getReader) throw new Error('stream HTTP ' + res.status);
     const reader = res.body.getReader();
