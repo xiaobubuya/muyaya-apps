@@ -879,11 +879,16 @@
   // 与 PhotoCraft 同形（桥把请求入队，下一帧 Shell::logic() 执行；Promise 不 settle，
   // 靠 request_repaint 冲刷队列）。CAD 是 2D 绘图命令域（LINE/CIRCLE/RECTANG/ERASE…）。
   async function executeCadCommands(commands) {
-    if (typeof window.execute_command !== 'function') return false;
+    var b = (typeof window.wasmBindings === 'object' && window.wasmBindings) ? window.wasmBindings : {};
+    var exec = (typeof window.execute_command === 'function') ? window.execute_command
+      : (typeof b.execute_command === 'function' ? b.execute_command : null);
+    if (!exec) return false;
+    var rp = (typeof window.request_repaint === 'function') ? window.request_repaint
+      : (typeof b.request_repaint === 'function' ? b.request_repaint : null);
     function submit(id, params) {
-      var p = window.execute_command(id, JSON.stringify(params || {}));
+      var p = exec(id, JSON.stringify(params || {}));
       if (p && typeof p.catch === 'function') p.catch(function (e) { console.warn('[CAD bridge] rejected:', e && e.message); });
-      if (typeof window.request_repaint === 'function') window.request_repaint();
+      if (rp) rp();
     }
     var applied = 0;
     for (var i = 0; i < (commands || []).length; i++) {
