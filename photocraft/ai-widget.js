@@ -80,6 +80,16 @@
       currentTool = 'lightcraft';
       return 'LightCraft';
     }
+    // CADCraft：canvas id 是 cadcraft_canvas，桥把 execute_command 挂到
+    // window.wasmBindings 再由 cad-shim.js 抄到 window。它和 PhotoCraft 一样有
+    // execute_command，但命令域是 2D CAD 绘图。不单独识别的话会落到默认值
+    // 'photocraft'，后端就按修图去解析，于是 CAD 页面里说"不具备绘图能力"。
+    if (document.getElementById('cadcraft_canvas')
+        || (window.wasmBindings && typeof window.wasmBindings.execute_command === 'function')) {
+      editorType = 'cadcraft';
+      currentTool = 'cadcraft';
+      return 'CADCraft';
+    }
     return null;
   }
 
@@ -103,6 +113,129 @@
    * opts.strict 是一组允许的 id：预设和滑块用的是写死的命令，写错要当场暴露，
    * 不能像旧映射表那样静默失败还提示"已应用"。
    */
+  /**
+   * 读当前文档状态 → 结构化快照（只读，不改任何东西）。
+   *
+   * 为什么需要：AI 不能靠"记住我改过什么"来理解文档。用户按一次 Ctrl+Z、
+   * 手动拖滑块、新建蒙版，那份记忆立刻失真，而且 AI 自己不知道。
+   * 正确做法是每轮对话前读"现在是什么"——文档本身才是唯一事实来源。
+   *
+   * 依赖 wasm 侧的 waker 修复（execute_command 现在会真的 resolve 并带回结果）。
+   * 老 wasm 上会超时，此时返回 null，调用方按"无状态"处理，不影响原有流程。
+   */
+  async function inspectDocumentState() {
+    if (!hasPhotoCraftAIBridge() || !window.has_session()) return null;
+
+    // 首选：同步读引擎每帧推上来的快照（inspect_state 导出）。
+    // 这条路径不排队、不 await、不碰 waker —— wasm 上最可靠。
+    try {
+      if (typeof window.inspect_state === 'function') {
+        const raw = window.inspect_state();
+        if (raw && typeof raw === 'string' && raw.length > 2) {
+          const parsed = JSON.parse(raw);
+          return normalizeState(parsed);
+        }
+      }
+    } catch (e) {
+      console.warn('[AI Widget] inspect_state 读取失败:', e && e.message);
+    }
+
+    // 兜底：老 wasm 没有 inspect_state，退回异步命令（可能拿不到结果）
+    return await inspectViaCommands();
+  }
+
+  /** 把引擎快照规整成前端统一格式 */
+  function normalizeState(parsed) {
+    try {
+      const out = {};
+      const L = parsed.layers;
+      if (L) {
+        const arr = Array.isArray(L) ? L : (L.layers || []);
+        out.layerCount = arr.length;
+        out.activeLayer = L && L.activeLayer !== undefined ? L.activeLayer : null;
+        out.layers = arr.slice(0, 40).map(function (x) {
+          const o = { name: x.name, kind: x.kind };
+          if (x.visible === false) o.hidden = true;
+          if (x.hasMask || x.mask) o.hasMask = true;
+          if (x.selected) o.selected = true;
+          if (x.active) o.active = true;
+          if (x.parent) o.parent = x.parent;
+          return o;
+        });
+        if (arr.length > 40) out.layersTruncated = arr.length - 40;
+      }
+      if (parsed.document) out.document = parsed.document;
+      out.hasSelection = !!parsed.selection;
+      if (parsed.selection) {
+        const n = parsed.selection.subpaths;
+        if (typeof n === 'number') out.selectionSubpaths = n;
+      }
+      // 一个都没有说明文档还没开
+      if (out.layerCount === undefined && !out.document) return null;
+      return out;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** 兜底路径：用 execute_command 逐条读（老 wasm 或 inspect_state 不可用时） */
+  async function inspectViaCommands() {
+    const LIMIT = 4000;
+    async function readCmd(command, params) {
+      try {
+        const raw = await Promise.race([
+          window.execute_command(command, JSON.stringify(params || {})),
+          new Promise(function (_, rej) { setTimeout(function () { rej(new Error('__timeout__')); }, LIMIT); }),
+        ]);
+        let v = raw;
+        if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { /* 非 JSON 原样 */ } }
+        return { ok: true, data: v };
+      } catch (e) {
+        return { ok: false, error: e && e.message ? e.message : String(e) };
+      }
+    }
+
+    try {
+      const [docR, layersR, selR] = await Promise.all([
+        readCmd('document.inspect', {}),
+        readCmd('layer.list', { flat: true }),
+        readCmd('select.toWorkPath', { tolerance: 2 }),
+      ]);
+      if (!docR.ok && !layersR.ok) return null;
+      return normalizeState({
+        document: docR.ok ? docR.data : null,
+        layers: layersR.ok ? layersR.data : null,
+        selection: selR.ok ? selR.data : null,
+      });
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** 把状态快照压成一行人话，塞进 payload 给后端拼 prompt */
+  function describeState(snap) {
+    if (!snap) return null;
+    const parts = [];
+    if (snap.document && typeof snap.document === 'object') {
+      const d = snap.document;
+      const w = d.width || d.w, h = d.height || d.h;
+      if (w && h) parts.push('画布 ' + w + '×' + h);
+      if (d.mode) parts.push('模式 ' + d.mode);
+    }
+    if (typeof snap.layerCount === 'number') {
+      let s = snap.layerCount + ' 个图层';
+      const masked = (snap.layers || []).filter(function (L) { return L.hasMask; }).length;
+      if (masked) s += '（' + masked + ' 个带蒙版）';
+      parts.push(s);
+    }
+    if (snap.hasSelection) {
+      parts.push('当前有选区' + (snap.selectionSubpaths ? '（' + snap.selectionSubpaths + ' 条子路径）' : ''));
+    } else {
+      parts.push('当前无选区');
+    }
+    return parts.length ? parts.join('，') : null;
+  }
+
   async function executePhotoCraftCommands(commands, opts) {
     if (!hasPhotoCraftAIBridge() || !window.has_session()) return false;
     const strict = opts && opts.strict ? opts.strict : null;
@@ -764,178 +897,143 @@
   }
 
   // ── CSS ──
+  // 深色主题：三个编辑器（PhotoCraft #1a1d21 / CADCraft #22282f / LightCraft #1a1a1a）
+  // 都是深色，原来的暖米色面板（#f7f3ea）贴在旁边非常跳，这是"丑"的主因。
+  // 现在面板取编辑器同色域 + 玻璃拟态，融入而不抢戏。
   const css = `
-    /* 纸感配色：和木芽芽同一套（纸 #f7f3ea / 线 #ddd5c4 / 墨 #262320）。
-       原来那抹亮蓝（#2d8cf0 / #3d7eff / #5a9bff）在纸面编辑器旁边太跳，全部下线。 */
-    #ai-widget-btn{position:fixed;z-index:99999;background:#262320;color:#f7f3ea;width:56px;height:56px;border-radius:50%;border:none;cursor:grab;font-size:26px;display:flex;align-items:center;justify-content:center;box-shadow:0 4px 16px rgba(60,48,32,.22);transition:transform .2s,box-shadow .2s;touch-action:none;user-select:none}
-    #ai-widget-btn:hover{transform:scale(1.1);box-shadow:0 6px 20px rgba(60,48,32,.3)}
-    #ai-widget-btn.dragging{cursor:grabbing;transition:none;box-shadow:0 10px 26px rgba(60,48,32,.35)}
-    #ai-widget-btn .badge{position:absolute;top:-2px;right:-2px;background:#a34a3a;color:#fff;font-size:10px;width:16px;height:16px;border-radius:50%;display:none;align-items:center;justify-content:center}
-    #ai-widget-btn .badge.show{display:flex}
+    /* ── 唤起手柄（收起态）── */
+    #ai-widget-handle{position:fixed;z-index:99999;right:0;top:50%;transform:translateY(-50%);
+      background:rgba(30,33,38,.96);color:#c8c5c0;border:1px solid rgba(255,255,255,.10);border-right:none;
+      border-radius:10px 0 0 10px;padding:14px 7px;cursor:pointer;font-size:11.5px;font-family:inherit;
+      writing-mode:vertical-rl;letter-spacing:.14em;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+      box-shadow:-4px 0 18px rgba(0,0,0,.32);transition:background .15s,color .15s}
+    #ai-widget-handle:hover{background:rgba(42,46,53,.98);color:#f0eeea}
+    #ai-widget-handle.hidden{display:none}
 
-    #ai-widget-panel{position:fixed;z-index:99998;width:400px;max-height:560px;background:#f7f3ea;color:#262320;border:1px solid #ddd5c4;border-radius:12px;display:none;flex-direction:column;box-shadow:0 8px 32px rgba(60,48,32,.18);overflow:hidden}
-    #ai-widget-panel.open{display:flex}
+    /* ── 面板 ── */
+    #ai-widget-panel{position:fixed;z-index:99998;top:0;right:0;bottom:0;width:360px;max-height:none;
+      background:rgba(26,29,33,.95);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+      color:#e8e6e3;border-left:1px solid rgba(255,255,255,.09);
+      display:none;flex-direction:column;
+      box-shadow:-16px 0 48px rgba(0,0,0,.48);overflow:hidden;
+      transform:translateX(100%);transition:transform .22s ease}
+    #ai-widget-panel.open{display:flex;transform:none}
+    @media (max-width:760px){#ai-widget-panel{width:min(360px,92vw)}}
 
-    #ai-widget-header{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:#efe9dc;border-bottom:1px solid #ddd5c4;flex-shrink:0}
-    #ai-widget-header .title{font-size:14px;font-weight:600;color:#262320;display:flex;align-items:center;gap:6px}
-    #ai-widget-header .status{display:flex;align-items:center;gap:4px;font-size:11px;color:#6f6860}
-    #ai-widget-header .dot{width:8px;height:8px;border-radius:50%;background:#8a8378}
-    #ai-widget-header .dot.online{background:#5c7a52}
+    /* ── 顶栏：标题 + 连接态 + 收起 ── */
+    #ai-widget-header{display:flex;align-items:center;gap:8px;padding:12px 14px 10px;
+      border-bottom:1px solid rgba(255,255,255,.06);flex-shrink:0}
+    #ai-widget-header .title{font-size:13.5px;font-weight:600;color:#f0eeea;
+      display:flex;align-items:center;gap:7px;flex:1}
+    #ai-widget-header .title .mark{width:16px;height:16px;border-radius:5px;flex-shrink:0;
+      background:linear-gradient(135deg,#5b8def,#8b5cf6)}
+    #ai-widget-header .status{display:flex;align-items:center;gap:5px;font-size:10.5px;color:#8a8783}
+    #ai-widget-header .dot{width:5px;height:5px;border-radius:50%;background:#6b6f75}
+    #ai-widget-header .dot.online{background:#5c9a5c;box-shadow:0 0 0 3px rgba(92,154,92,.16)}
     #ai-widget-header .dot.offline{background:#a34a3a}
-    #ai-widget-close{background:none;border:none;color:#6f6860;font-size:18px;cursor:pointer;padding:2px 6px;border-radius:4px}
-    #ai-widget-close:hover{color:#262320;background:#e8e1d1}
+    #ai-widget-close{background:none;border:none;color:#6b6f75;font-size:15px;cursor:pointer;
+      padding:3px 7px;border-radius:5px;line-height:1;flex-shrink:0}
+    #ai-widget-close:hover{background:rgba(255,255,255,.07);color:#e8e6e3}
 
-    #ai-widget-messages{flex:1;overflow-y:auto;padding:12px;min-height:200px;max-height:350px}
-    #ai-widget-messages .msg{max-width:85%;margin-bottom:10px;padding:8px 12px;border-radius:10px;font-size:13px;line-height:1.5;word-wrap:break-word}
-    #ai-widget-messages .msg.user{margin-left:auto;background:#262320;color:#f7f3ea}
-    #ai-widget-messages .msg.bot{background:#fcfaf5;color:#3b3733;border:1px solid #e6dfd0}
-    #ai-widget-messages .msg.system{background:transparent;color:#8a8378;font-size:11px;text-align:center;max-width:100%}
-    #ai-widget-messages .msg.error{background:#f4e6e2;color:#a34a3a}
-    #ai-widget-messages .msg .cmd-list{margin-top:6px;font-size:11px;color:#6f6860;background:#f1ecdf;padding:6px 8px;border-radius:6px;max-height:80px;overflow-y:auto}
-    #ai-widget-messages .msg .cmd-item{margin-bottom:2px}
-    #ai-widget-messages .msg .cmd-item .key{color:#7a5f3a;font-weight:600}
-    #ai-widget-messages .msg .cmd-item .val{color:#4f6f4a}
+    /* ── 状态条：AI 当前"看到"什么 ── */
+    #ai-state-bar{display:flex;align-items:center;gap:6px;padding:7px 14px;flex-shrink:0;
+      background:rgba(255,255,255,.028);border-bottom:1px solid rgba(255,255,255,.05);
+      font-size:11px;color:#8a8783;font-variant-numeric:tabular-nums;line-height:1.4}
+    #ai-state-bar .seg{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+    #ai-state-bar .seg .sd{width:4px;height:4px;border-radius:50%;background:#5d6167;flex-shrink:0}
+    #ai-state-bar .seg.has-sel{color:#7ba7d8}
+    #ai-state-bar .seg.has-sel .sd{background:#5b8def;box-shadow:0 0 0 2.5px rgba(91,141,239,.18)}
+    #ai-state-bar .sep{color:#3d4248}
+    #ai-state-bar .grow{flex:1}
+    #ai-state-refresh{background:none;border:none;color:#5d6167;cursor:pointer;font-size:12px;
+      padding:1px 4px;border-radius:4px;line-height:1}
+    #ai-state-refresh:hover{background:rgba(255,255,255,.07);color:#c8c5c0}
+    #ai-state-refresh.spin{animation:ai-spin .7s linear infinite}
+    @keyframes ai-spin{to{transform:rotate(360deg)}}
 
-    #ai-widget-input{display:flex;gap:6px;padding:10px 14px;border-top:1px solid #ddd5c4;flex-shrink:0}
-    #ai-widget-input input{flex:1;background:#fcfaf5;border:1px solid #ddd5c4;color:#262320;padding:8px 12px;border-radius:8px;font-size:13px;outline:none}
-    #ai-widget-input input:focus{border-color:#262320}
-    #ai-widget-input button{background:#262320;color:#f7f3ea;border:none;padding:8px 14px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:500}
-    #ai-widget-input button:disabled{opacity:.45;cursor:not-allowed}
-    #ai-widget-hint{padding:0 14px 10px;font-size:11px;line-height:1.5;color:#8a8378}
-    #ai-widget-hint kbd{font:inherit;padding:0 4px;border:1px solid #ddd5c4;border-radius:3px;background:#f1ecdf;color:#4a453e}
-    #ai-widget-input .clear-btn{background:#efe9dc;color:#4a453e}
-    #ai-widget-input .clear-btn:hover{background:#e8e1d1}
+    /* ── 消息区 ── */
+    #ai-widget-messages{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:13px;min-height:0}
+    #ai-widget-messages::-webkit-scrollbar{width:6px}
+    #ai-widget-messages::-webkit-scrollbar-thumb{background:rgba(255,255,255,.10);border-radius:3px}
 
-    /* ── 右侧抽屉（覆盖上面的浮动面板定位） ── */
-    #ai-widget-panel{position:fixed;top:0;right:0;bottom:0;width:400px;max-height:none;
-      background:#f7f3ea;border:none;border-left:1px solid #ddd5c4;border-radius:0;
-      box-shadow:-10px 0 34px rgba(60,48,32,.16);transform:translateX(100%);
-      transition:transform .2s ease;overflow:hidden}
-    #ai-widget-panel.open{transform:none}
-    @media (max-width:760px){#ai-widget-panel{width:min(400px,92vw)}}
+    .msg{font-size:12.5px;line-height:1.62;word-wrap:break-word}
+    .msg.user{align-self:flex-end;max-width:84%;background:#2c3037;color:#e8e6e2;
+      padding:8px 12px;border-radius:11px 11px 3px 11px}
+    .msg.bot{align-self:flex-start;max-width:94%;color:#c4c1bc}
+    .msg.bot .who{display:flex;align-items:center;gap:6px;color:#7d7a76;font-size:10.5px;margin-bottom:5px}
+    .msg.bot .who .ic{width:13px;height:13px;border-radius:4px;flex-shrink:0;
+      background:linear-gradient(135deg,#5b8def,#8b5cf6)}
+    .msg.system{align-self:center;color:#6b6f75;font-size:11px;text-align:center;max-width:100%}
+    .msg.error{align-self:flex-start;background:rgba(163,74,58,.14);border:1px solid rgba(163,74,58,.28);
+      color:#d08a7a;padding:7px 11px;border-radius:9px;font-size:11.5px}
 
-    /* 收起状态的唤起手柄：一条纸色书签，不再是亮蓝渐变条 */
-    #ai-widget-handle{position:fixed;top:50%;right:0;transform:translateY(-50%);z-index:99999;
-      width:34px;height:120px;border:none;border-left:1px solid #ddd5c4;border-top:1px solid #ddd5c4;
-      border-bottom:1px solid #ddd5c4;border-radius:10px 0 0 10px;
-      background:#f7f3ea;color:#4a453e;cursor:pointer;
-      display:flex;align-items:center;justify-content:center;
-      box-shadow:-3px 0 12px rgba(60,48,32,.12);padding:0;font-family:inherit}
-    #ai-widget-handle:hover{width:40px;background:#efe9dc;color:#262320}
-    #ai-widget-handle:focus-visible{outline:2px solid #8a8378;outline-offset:-3px}
-    #ai-widget-handle span{writing-mode:vertical-rl;font-size:11px;letter-spacing:2px;user-select:none}
+    /* ── 操作轨迹：语义化的步骤，不是命令 id ── */
+    .ai-ops{margin-top:8px;display:flex;flex-direction:column;gap:3px}
+    .ai-op{display:flex;align-items:baseline;gap:7px;font-size:11.5px;color:#9a9793;line-height:1.5}
+    .ai-op .n{width:14px;height:14px;border-radius:4px;background:rgba(91,141,239,.14);
+      color:#7ba7d8;font-size:9.5px;display:flex;align-items:center;justify-content:center;
+      flex-shrink:0;font-variant-numeric:tabular-nums;position:relative;top:1px}
+    .ai-op .lbl{flex:1}
+    .ai-op .lbl em{font-style:normal;color:#c8c5c0}
+    .ai-op .val{color:#6d8fa8;font-family:ui-monospace,Menlo,monospace;font-size:11px}
+    .ai-op .tech{color:#4d5157;font-family:ui-monospace,Menlo,monospace;font-size:10px;margin-left:4px}
+    .ai-op.reuse .n{background:rgba(92,154,92,.16);color:#7ab87a}
 
-    /* 标签页 */
-    .ai-tabs{display:flex;gap:2px;padding:6px 8px 0;border-bottom:1px solid #ddd5c4;flex-shrink:0}
-    .ai-tabs button{background:none;border:none;color:#8a8378;font-size:12.5px;
-      padding:7px 14px;border-radius:7px 7px 0 0;cursor:pointer;border-bottom:2px solid transparent}
-    .ai-tabs button.on{color:#262320;background:#efe9dc;border-bottom-color:#262320}
+    /* ── 结果缩略图（可折叠）── */
+    .ai-result{margin-top:9px}
+    .ai-result summary{display:inline-flex;align-items:center;gap:5px;cursor:pointer;
+      color:#6b8fa8;font-size:11px;list-style:none;user-select:none}
+    .ai-result summary::-webkit-details-marker{display:none}
+    .ai-result summary::before{content:"▸";font-size:9px;transition:transform .15s}
+    .ai-result[open] summary::before{transform:rotate(90deg)}
+    .ai-result summary:hover{color:#8fb8d8}
+    .ai-result .thumb{margin-top:7px;display:block;max-width:180px;border-radius:7px;
+      border:1px solid rgba(255,255,255,.10);box-shadow:0 4px 14px rgba(0,0,0,.35)}
 
-    .ai-body{flex:1;display:flex;flex-direction:column;min-height:0;overflow:hidden}
-    .ai-body[hidden]{display:none}
+    /* ── 附图预览（发送前）── */
+    #ai-attach-preview{display:none;align-items:center;gap:8px;padding:8px 14px 0;flex-shrink:0}
+    #ai-attach-preview.show{display:flex}
+    #ai-attach-preview img{width:42px;height:42px;object-fit:cover;border-radius:6px;
+      border:1px solid rgba(255,255,255,.12)}
+    #ai-attach-preview .nm{flex:1;font-size:11px;color:#8a8783;overflow:hidden;
+      text-overflow:ellipsis;white-space:nowrap}
+    #ai-attach-preview .rm{background:none;border:none;color:#6b6f75;cursor:pointer;
+      font-size:14px;padding:2px 6px;border-radius:4px;line-height:1}
+    #ai-attach-preview .rm:hover{background:rgba(255,255,255,.07);color:#d08a7a}
 
-    /* 预设网格 */
-    .ai-preset-wrap{flex:1;overflow-y:auto;padding:12px}
-    .ai-preset-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:9px}
-    .ai-preset{border:1px solid #ddd5c4;border-radius:9px;overflow:hidden;cursor:pointer;
-      background:#fcfaf5;transition:border-color .15s}
-    .ai-preset:hover{border-color:#8a8378}
-    .ai-preset.on{border-color:#262320;box-shadow:0 0 0 1px #262320 inset}
-    .ai-preset .thumb{height:62px;background:linear-gradient(135deg,#e9e1cf,#d9d0bb);position:relative}
-    .ai-preset .thumb::after{content:"";position:absolute;inset:0;
-      background:linear-gradient(45deg,rgba(120,100,70,.16),transparent 60%)}
-    .ai-preset .nm{padding:7px 9px;font-size:11.5px;color:#4a453e}
-    .ai-preset.is-failed{border-color:#a34a3a;box-shadow:0 0 0 1px #a34a3a inset}
-    .ai-preset .thumb.approx::before{content:"近似";position:absolute;right:4px;bottom:3px;
-      font-size:9px;letter-spacing:.04em;color:#f7f3ea;background:rgba(38,35,32,.42);
-      padding:1px 4px;border-radius:3px;z-index:1}
-    .ai-cats{display:flex;gap:6px;padding:10px 12px 0;flex-shrink:0}
-    .ai-cats button{flex:1;padding:6px 0;font-size:12px;font-family:inherit;cursor:pointer;
-      border:1px solid #ddd5c4;border-radius:7px;background:#f7f3ea;color:#8a8378}
-    .ai-cats button.on{background:#262320;border-color:#262320;color:#f7f3ea}
+    /* ── 输入区 ── */
+    #ai-widget-input{display:flex;align-items:flex-end;gap:7px;padding:11px 14px 0;flex-shrink:0}
+    #ai-input-wrap{flex:1;display:flex;align-items:flex-end;gap:7px;background:#22262b;
+      border:1px solid #30353c;border-radius:11px;padding:7px 7px 7px 11px;transition:.15s}
+    #ai-input-wrap:focus-within{border-color:#4a5563;background:#252a30}
+    #ai-input-wrap.dragover{border-color:#5b8def;background:rgba(91,141,239,.08)}
+    #ai-msg-input{flex:1;background:none;border:none;outline:none;color:#e4e2de;
+      font-size:12.5px;font-family:inherit;padding:4px 0;resize:none;min-height:20px;max-height:120px;
+      line-height:1.5}
+    #ai-msg-input::placeholder{color:#65696f}
+    #ai-attach-btn{background:none;border:none;color:#6b6f75;cursor:pointer;font-size:15px;
+      padding:2px 3px;border-radius:5px;line-height:1;flex-shrink:0}
+    #ai-attach-btn:hover{background:rgba(255,255,255,.07);color:#c8c5c0}
+    #ai-send-btn{background:#e8e6e2;border:none;color:#1a1d21;width:28px;height:28px;
+      border-radius:7px;cursor:pointer;font-size:14px;display:flex;align-items:center;
+      justify-content:center;flex-shrink:0;transition:.15s}
+    #ai-send-btn:hover:not(:disabled){background:#fff}
+    #ai-send-btn:disabled{opacity:.32;cursor:default}
 
-    /* 预设模块滑块 */
-    .ai-modules{border-top:1px solid #ddd5c4;background:#f9f6ef;max-height:46%;overflow-y:auto;
-      padding:10px 12px 12px;flex-shrink:0}
-    .ai-modules[hidden]{display:none}
-    .ai-modules.busy{opacity:.55}
-    .ai-mod-head{display:flex;align-items:center;justify-content:space-between;
-      font-size:11.5px;color:#4a453e;margin-bottom:8px}
-    .ai-mod-head button{background:none;border:none;color:#8a8378;font-size:11px;cursor:pointer;
-      font-family:inherit;padding:2px 4px}
-    .ai-mod-head button:hover{color:#262320}
-    .ai-mod{margin-bottom:9px}
-    .ai-mod .row{display:flex;justify-content:space-between;font-size:11px;color:#8a8378;margin-bottom:3px}
-    .ai-mod .row .val{color:#4a453e;font-variant-numeric:tabular-nums}
-    .ai-mod.is-ai .name::after{content:" · AI";font-size:9.5px;color:#a39a8b}
-    .ai-mod input[type=range]{width:100%;height:3px;accent-color:#4a453e}
+    /* ── 底部提示 ── */
+    #ai-widget-hint{text-align:center;color:#585c62;font-size:10.5px;padding:8px 14px 12px;
+      flex-shrink:0;line-height:1.5}
+    #ai-widget-hint kbd{background:#2c3037;border:1px solid #3a3f47;border-radius:4px;
+      padding:1px 4px;font-size:10px;font-family:inherit;color:#8a8783}
 
-    /* 基础调整折叠区 */
-    .ai-basic{border-top:1px solid #ddd5c4;flex-shrink:0}
-    .ai-basic>summary{padding:9px 12px;font-size:11.5px;color:#4a453e;cursor:pointer;
-      list-style:none;user-select:none}
-    .ai-basic>summary::before{content:"▸ ";color:#8a8378}
-    .ai-basic[open]>summary::before{content:"▾ "}
-    .ai-basic .ai-slider-wrap{max-height:260px}
-
-    /* 姿势（实验） */
-    .ai-tabs button .exp{font-size:8.5px;margin-left:3px;padding:1px 3px;border-radius:3px;
-      background:#e4dccb;color:#7a7265;font-style:normal;vertical-align:super}
-    .ai-pose-steps{display:flex;gap:6px;padding:9px 12px 0;font-size:11px;color:#a39a8b;flex-shrink:0}
-    .ai-pose-steps span{flex:1;text-align:center;padding:4px 0;border-radius:6px;background:#f2ece0}
-    .ai-pose-steps span.on{background:#262320;color:#f7f3ea}
-    .ai-pose-pane{flex:1;display:flex;flex-direction:column;min-height:0;padding:10px 12px 12px;gap:9px;overflow-y:auto}
-    .ai-pose-pane[hidden]{display:none}
-    .ai-pose-photo{height:104px;border:1px solid #ddd5c4;border-radius:8px;background:#efe9dc center/contain no-repeat}
-    .ai-pose-checks{list-style:none;margin:0;padding:0;font-size:11.5px;color:#4a453e;display:flex;flex-direction:column;gap:4px}
-    .ai-pose-checks li.bad{color:#a34a3a}
-    .ai-pose-row{display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:#8a8378}
-    .ai-seg{display:flex;gap:4px}
-    .ai-seg button{padding:4px 10px;font-size:11.5px;font-family:inherit;cursor:pointer;
-      border:1px solid #ddd5c4;border-radius:6px;background:#f7f3ea;color:#8a8378}
-    .ai-seg button.on{background:#262320;border-color:#262320;color:#f7f3ea}
-    .ai-pose-next,.ai-pose-bar button,.ai-pose-actions button{padding:7px 12px;font-size:12px;font-family:inherit;
-      border:1px solid #262320;border-radius:7px;background:#262320;color:#f7f3ea;cursor:pointer}
-    .ai-pose-next:disabled,.ai-pose-bar button:disabled{opacity:.4;cursor:default}
-    .ai-pose-filters{display:flex;gap:5px;flex-shrink:0}
-    .ai-pose-filters select,.ai-pose-filters input{flex:1;min-width:0;font-size:11px;font-family:inherit;
-      padding:4px 6px;border:1px solid #ddd5c4;border-radius:6px;background:#fcfaf5;color:#4a453e}
-    .ai-pose-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;overflow-y:auto;flex:1;min-height:80px}
-    .ai-pose-item{border:1px solid #ddd5c4;border-radius:7px;overflow:hidden;background:#fcfaf5;cursor:pointer;padding:0}
-    .ai-pose-item img{width:100%;aspect-ratio:3/4;object-fit:cover;display:block;background:#efe9dc}
-    .ai-pose-item span{display:block;font-size:10px;color:#8a8378;padding:2px 0}
-    .ai-pose-item.on{border-color:#262320;box-shadow:0 0 0 1px #262320 inset}
-    .ai-pose-empty{grid-column:1/-1;font-size:11px;color:#8a8378;text-align:center;padding:12px 0}
-    .ai-pose-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:#8a8378}
-    .ai-pose-progress{font-size:11.5px;color:#4a453e;display:flex;flex-direction:column;gap:6px}
-    .ai-pose-progress .row{display:flex;justify-content:space-between;color:#8a8378}
-    .ai-pose-progress .row.on{color:#262320}
-    .ai-pose-progress .row.bad{color:#a34a3a}
-    .ai-pose-progress button{margin-top:6px;padding:6px 10px;font-size:11.5px;font-family:inherit;
-      border:1px solid #ddd5c4;border-radius:7px;background:#f7f3ea;color:#262320;cursor:pointer;align-self:flex-start}
-    .ai-cmp{position:relative;border-radius:8px;overflow:hidden;border:1px solid #ddd5c4;background:#efe9dc}
-    .ai-cmp img{display:block;width:100%}
-    .ai-cmp-top{position:absolute;inset:0;overflow:hidden;clip-path:inset(0 50% 0 0)}
-    .ai-cmp input{position:absolute;left:8px;right:8px;bottom:6px;width:calc(100% - 16px);accent-color:#262320}
-    .ai-pose-actions{display:flex;gap:6px}
-    .ai-pose-actions a{flex:1;text-align:center;padding:7px 10px;font-size:12px;border-radius:7px;
-      background:#262320;color:#f7f3ea;text-decoration:none}
-    .ai-pose-actions button{flex:1;background:#f7f3ea;color:#262320;border-color:#ddd5c4}
-    .ai-pose-foot{display:flex;justify-content:flex-end}
-    .ai-link{background:none;border:none;color:#8a8378;font-size:10.5px;cursor:pointer;font-family:inherit;padding:2px}
-    .ai-cats button .adm{font-style:normal;font-size:8.5px;margin-left:3px;color:#a34a3a}
-
-    /* 调整滑块 */
-    .ai-slider-wrap{flex:1;overflow-y:auto;padding:14px 14px 18px;display:flex;flex-direction:column;gap:15px}
-    .ai-slider .row{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
-    .ai-slider .name{font-size:12px;color:#4a453e}
-    .ai-slider .val{font-size:11.5px;color:#4a453e;font-variant-numeric:tabular-nums}
-    .ai-slider input[type=range]{width:100%;-webkit-appearance:none;height:4px;border-radius:2px;
-      background:#ddd5c4;outline:none;cursor:pointer}
-    .ai-slider input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;
-      border-radius:50%;background:#4a453e;border:2px solid #f7f3ea;box-shadow:0 1px 4px rgba(60,48,32,.28)}
-    .ai-slider input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;
-      background:#4a453e;border:2px solid #f7f3ea}
+    /* ── 忙碌态 ── */
+    #ai-widget-panel.busy #ai-msg-input{opacity:.6}
+    .ai-typing{display:inline-flex;gap:3px;align-items:center;padding:3px 0}
+    .ai-typing i{width:4px;height:4px;border-radius:50%;background:#6b6f75;
+      animation:ai-blink 1.3s infinite}
+    .ai-typing i:nth-child(2){animation-delay:.18s}
+    .ai-typing i:nth-child(3){animation-delay:.36s}
+    @keyframes ai-blink{0%,60%,100%{opacity:.28}30%{opacity:1}}
   `;
 
   // ── Inject CSS ──
@@ -955,92 +1053,43 @@
   panel.id = 'ai-widget-panel';
   panel.innerHTML = `
     <div id="ai-widget-header">
-      <span class="title">✨ AI 修图</span>
+      <span class="title"><span class="mark"></span>AI 修图</span>
       <span class="status"><span class="dot" id="ai-widget-dot"></span><span id="ai-widget-status-text">连接中</span></span>
       <button id="ai-widget-close" title="收起">⟩</button>
     </div>
-    <div class="ai-tabs">
-      <button data-tab="chat" class="on">对话</button>
-      <button data-tab="preset">预设 · 调整</button>
-      <button data-tab="pose">姿势<i class="exp">实验</i></button>
-    </div>
-    <div class="ai-body" data-body="chat">
-      <div id="ai-widget-messages">
-        <div class="msg system">直接描述你想要的效果，AI 会在编辑器中实时调整</div>
-      </div>
-      <div id="ai-widget-input">
-        <input type="text" id="ai-msg-input" placeholder="描述修图需求..." disabled>
-        <button id="ai-clear-btn" class="clear-btn" title="撤销本次调整" disabled>⟲</button>
-        <button id="ai-send-btn" disabled>发送</button>
-      </div>
-      <div id="ai-widget-hint">💡 想回退：点 ⟲ 撤销本次调整，或直接按 <kbd>Ctrl</kbd>+<kbd>Z</kbd></div>
-    </div>
-    <div class="ai-body" data-body="preset" hidden>
-      <div class="ai-cats" id="ai-cats">
-        <button data-cat="portrait" class="on">人像</button>
-        <button data-cat="landscape">风景</button>
-      </div>
-      <div class="ai-preset-wrap"><div class="ai-preset-grid" id="ai-preset-grid"></div></div>
-      <div class="ai-modules" id="ai-modules" hidden></div>
-      <details class="ai-basic" id="ai-basic">
-        <summary>基础调整</summary>
-        <div class="ai-slider-wrap" id="ai-slider-wrap"></div>
-      </details>
+
+    <!-- 状态条：AI 当前"看到"什么。有选区时会高亮，因为它会改变 AI 的行为。
+         每轮对话前自动刷新，也可以点 ⟳ 手动刷。 -->
+    <div id="ai-state-bar">
+      <span class="seg" id="ai-state-layers"><span class="sd"></span><span class="t">—</span></span>
+      <span class="sep">·</span>
+      <span class="seg" id="ai-state-mask"><span class="sd"></span><span class="t">—</span></span>
+      <span class="sep">·</span>
+      <span class="seg" id="ai-state-sel"><span class="sd"></span><span class="t">—</span></span>
+      <span class="grow"></span>
+      <button id="ai-state-refresh" title="重新读取文档状态">⟳</button>
     </div>
 
-    <div class="ai-body" data-body="pose" hidden>
-      <div class="ai-pose-steps">
-        <span data-step="1" class="on">① 检查</span>
-        <span data-step="2">② 选姿势</span>
-        <span data-step="3">③ 生成</span>
-      </div>
+    <div id="ai-widget-messages">
+      <div class="msg system">直接描述想要的效果，AI 会在编辑器里实时调整</div>
+    </div>
 
-      <div class="ai-pose-pane" data-pane="1">
-        <div class="ai-pose-photo" id="ai-pose-photo"></div>
-        <ul class="ai-pose-checks" id="ai-pose-checks"><li>正在检查这张照片…</li></ul>
-        <div class="ai-pose-row">
-          <span>模式</span>
-          <div class="ai-seg" id="ai-pose-mode">
-            <button data-mode="full" class="on">全身</button>
-            <button data-mode="half">半身</button>
-          </div>
-        </div>
-        <button class="ai-pose-next" id="ai-pose-next" disabled>继续选姿势 →</button>
-      </div>
+    <!-- 附图预览（选中文件后出现在输入框上方）-->
+    <div id="ai-attach-preview">
+      <img id="ai-attach-thumb" alt="">
+      <span class="nm" id="ai-attach-name"></span>
+      <button class="rm" id="ai-attach-remove" title="移除">✕</button>
+    </div>
 
-      <div class="ai-pose-pane" data-pane="2" hidden>
-        <div class="ai-cats" id="ai-pose-groups"></div>
-        <div class="ai-pose-filters">
-          <select id="ai-pose-cat"></select>
-          <select id="ai-pose-angle"></select>
-          <input id="ai-pose-search" placeholder="搜动作…">
-        </div>
-        <div class="ai-pose-grid" id="ai-pose-grid"></div>
-        <div class="ai-pose-bar">
-          <span id="ai-pose-picked">还没选姿势</span>
-          <button id="ai-pose-gen" disabled>生成 →</button>
-        </div>
-      </div>
-
-      <div class="ai-pose-pane" data-pane="3" hidden>
-        <div class="ai-pose-progress" id="ai-pose-progress"></div>
-        <div class="ai-pose-result" id="ai-pose-result" hidden>
-          <div class="ai-cmp" id="ai-cmp">
-            <img id="ai-cmp-a" alt="原图">
-            <div class="ai-cmp-top" id="ai-cmp-top"><img id="ai-cmp-b" alt="结果"></div>
-            <input type="range" id="ai-cmp-range" min="0" max="100" value="50">
-          </div>
-          <div class="ai-pose-actions">
-            <a id="ai-pose-dl" download>下载图片</a>
-            <button id="ai-pose-again">重新生成</button>
-            <button id="ai-pose-back">换个姿势</button>
-          </div>
-        </div>
-        <div class="ai-pose-foot">
-          <button id="ai-pose-admin" class="ai-link">管理员口令</button>
-        </div>
+    <div id="ai-widget-input">
+      <div id="ai-input-wrap">
+        <textarea id="ai-msg-input" rows="1" placeholder="描述修图需求…" disabled></textarea>
+        <button id="ai-attach-btn" title="附图（也可拖拽或粘贴）">📎</button>
+        <button id="ai-send-btn" disabled>↑</button>
       </div>
     </div>
+    <div id="ai-widget-hint">💡 <kbd>Ctrl</kbd>+<kbd>Z</kbd> 可撤销任意一步 · 支持拖图/粘贴</div>
+    <input type="file" id="ai-file-input" accept="image/*" hidden>
   `;
   document.body.appendChild(panel);
 
@@ -1053,7 +1102,16 @@
   const messagesEl = document.getElementById('ai-widget-messages');
   const msgInput = document.getElementById('ai-msg-input');
   const sendBtn = document.getElementById('ai-send-btn');
-  const clearBtn = document.getElementById('ai-clear-btn');
+  const attachBtn = document.getElementById('ai-attach-btn');
+  const fileInput = document.getElementById('ai-file-input');
+  const attachPreview = document.getElementById('ai-attach-preview');
+  const attachThumb = document.getElementById('ai-attach-thumb');
+  const attachName = document.getElementById('ai-attach-name');
+  const attachRemove = document.getElementById('ai-attach-remove');
+  const stateLayers = document.getElementById('ai-state-layers');
+  const stateMask = document.getElementById('ai-state-mask');
+  const stateSel = document.getElementById('ai-state-sel');
+  const stateRefresh = document.getElementById('ai-state-refresh');
 
   // ── WebSocket ──
   async function connectWS() {
@@ -1067,7 +1125,6 @@
       reconnectAttempts = 0;
       msgInput.disabled = false;
       sendBtn.disabled = false;
-      clearBtn.disabled = false;
       console.log('[AI Widget] WebSocket connected');
     };
 
@@ -1115,27 +1172,302 @@
     return el;
   }
 
+  // ══════════════════════════════════════════════════════════════════
+  // 状态条：把 inspectDocumentState() 的结果显示出来
+  // 让用户知道"AI 现在看到的是什么" —— AI 做错时能立刻看出原因
+  // （比如它以为有选区，其实没有）。
+  // ══════════════════════════════════════════════════════════════════
+
+  function setStateSeg(el, text, highlight) {
+    if (!el) return;
+    const t = el.querySelector('.t');
+    if (t) t.textContent = text;
+    el.classList.toggle('has-sel', !!highlight);
+  }
+
+  function renderStateBar(snap) {
+    if (!snap) {
+      setStateSeg(stateLayers, '状态未知');
+      setStateSeg(stateMask, '—');
+      setStateSeg(stateSel, '—');
+      return;
+    }
+    // 图层
+    const n = typeof snap.layerCount === 'number' ? snap.layerCount : null;
+    setStateSeg(stateLayers, n === null ? '—' : n + ' 层');
+
+    // 蒙版
+    const masked = (snap.layers || []).filter(function (L) { return L.hasMask; }).length;
+    setStateSeg(stateMask, masked ? masked + ' 蒙版' : '无蒙版');
+
+    // 选区（有选区时高亮，因为它改变 AI 行为）
+    if (snap.hasSelection) {
+      setStateSeg(stateSel, '有选区', true);
+    } else {
+      setStateSeg(stateSel, '无选区');
+    }
+  }
+
+  let lastSnap = null;
+  let stateBusy = false;
+
+  async function refreshStateBar(silent) {
+    if (stateBusy) return lastSnap;
+    stateBusy = true;
+    if (!silent && stateRefresh) stateRefresh.classList.add('spin');
+    try {
+      const snap = await inspectDocumentState(3500);
+      lastSnap = snap;
+      renderStateBar(snap);
+      return snap;
+    } finally {
+      stateBusy = false;
+      if (stateRefresh) stateRefresh.classList.remove('spin');
+    }
+  }
+
+  if (stateRefresh) {
+    stateRefresh.addEventListener('click', function () { refreshStateBar(false); });
+  }
+
+  // ══════════════════════════════════════════════════════════════════
+  // 操作轨迹：把命令 id 翻译成人话
+  // 用户不需要看 select.subject，需要知道"AI 自动识别了天空"还是"用了你的选区"
+  // ══════════════════════════════════════════════════════════════════
+
+  /** 命令 id → 人类可读的步骤描述。返回 { label, value?, tech } */
+  function describeCommand(id, params) {
+    const p = params || {};
+    const map = {
+      'select.subject':        { label: '自动识别主体' },
+      'select.focusArea':      { label: '自动识别焦点区域' },
+      'select.object':         { label: '按对象选择' },
+      'select.rect':           { label: '框选区域', value: (p.width && p.height) ? p.width + '×' + p.height : '' },
+      'select.quick':          { label: '套索选区' },
+      'select.all':            { label: '全选' },
+      'select.deselect':       { label: '取消选区' },
+      'select.inverse':        { label: '反选' },
+      'layer.layerMask.revealSelection': { label: '建立蒙版（基于选区）', reuse: true },
+      'layer.layerMask.revealAll':       { label: '建立蒙版（全显）' },
+      'layer.layerMask.hideAll':         { label: '建立蒙版（全隐）' },
+      'layer.vectorMask.add':            { label: '添加矢量蒙版' },
+      'layer.createClippingMask':        { label: '创建剪贴蒙版' },
+      'layer.newAdjustmentLayer.brightnessContrast': { label: '亮度/对比度', value: fmtPairs(p, ['brightness', 'contrast']) },
+      'layer.newAdjustmentLayer.levels':             { label: '色阶' },
+      'layer.newAdjustmentLayer.curves':             { label: '曲线' },
+      'layer.newAdjustmentLayer.hueSaturation':      { label: '色相/饱和度', value: fmtPairs(p, ['hue', 'saturation', 'lightness']) },
+      'layer.newAdjustmentLayer.selectiveColor':     { label: '可选颜色' },
+      'layer.newAdjustmentLayer.colorBalance':       { label: '色彩平衡' },
+      'layer.newAdjustmentLayer.photoFilter':        { label: '照片滤镜' },
+      'layer.newAdjustmentLayer.blackWhite':         { label: '黑白' },
+      'layer.newAdjustmentLayer.gradientMap':        { label: '渐变映射' },
+      'image.adjustments.brightnessContrast': { label: '调整亮度/对比度', value: fmtPairs(p, ['brightness', 'contrast']) },
+      'image.adjustments.hueSaturation':      { label: '调整色相/饱和度', value: fmtPairs(p, ['hue', 'saturation', 'lightness']) },
+      'image.adjustments.levels':             { label: '调整色阶' },
+      'image.adjustments.curves':             { label: '调整曲线' },
+      'image.adjustments.blackWhite':         { label: '转为黑白' },
+      'image.adjustments.colorBalance':       { label: '调整色彩平衡' },
+      'image.adjustments.photoFilter':        { label: '照片滤镜' },
+      'image.adjustments.vibrance':           { label: '调整自然饱和度', value: fmtPairs(p, ['vibrance']) },
+      'image.adjustments.exposure':           { label: '调整曝光', value: fmtPairs(p, ['exposure']) },
+      'edit.undo':             { label: '撤销' },
+      'edit.redo':             { label: '重做' }
+    };
+
+    const hit = map[id];
+    if (hit) return { label: hit.label, value: hit.value || '', tech: id, reuse: !!hit.reuse };
+
+    // 兜底：把 id 转成可读片段（image.adjustments.xxx → 调整 xxx）
+    let fallback = id;
+    if (id.indexOf('image.adjustments.') === 0) fallback = '调整 ' + id.slice(18);
+    else if (id.indexOf('layer.newAdjustmentLayer.') === 0) fallback = '新建 ' + id.slice(26);
+    else if (id.indexOf('filter.') === 0) fallback = '滤镜 ' + id.slice(7);
+    return { label: fallback, value: '', tech: id };
+  }
+
+  function fmtPairs(params, keys) {
+    const out = [];
+    for (const k of keys) {
+      const v = params[k];
+      if (typeof v === 'number' && v !== 0) out.push((v > 0 ? '+' : '') + v);
+    }
+    return out.join(' / ');
+  }
+
+  /** 渲染一组操作轨迹 HTML */
+  function renderOpsHtml(commands) {
+    if (!commands || !commands.length) return '';
+    const rows = [];
+    let n = 0;
+    for (const cmd of commands) {
+      const id = cmd && cmd.id;
+      if (!id) continue;
+      // 折叠：连续相同 id 合并
+      const prev = rows.length ? rows[rows.length - 1] : null;
+      if (prev && prev.tech === id) { prev.count++; continue; }
+      n++;
+      const d = describeCommand(id, cmd.params);
+      rows.push({ n: n, label: d.label, value: d.value, tech: d.tech, reuse: d.reuse, count: 1 });
+    }
+    if (!rows.length) return '';
+
+    const html = rows.map(function (r) {
+      const cnt = r.count > 1 ? ' ×' + r.count : '';
+      const val = r.value ? '<span class="val">' + escapeHtml(r.value) + '</span>' : '';
+      return '<div class="ai-op' + (r.reuse ? ' reuse' : '') + '" title="' + escapeHtml(r.tech) + '">'
+        + '<span class="n">' + r.n + '</span>'
+        + '<span class="lbl">' + escapeHtml(r.label) + cnt + '</span>'
+        + val
+        + '</div>';
+    }).join('');
+
+    return '<div class="ai-ops">' + html + '</div>';
+  }
+
+  // ══════════════════════════════════════════════════════════════════
+  // 结果缩略图：执行完抓一张，贴在对话里
+  // 多轮编辑时能往回翻看"这一步之后长什么样"
+  // ══════════════════════════════════════════════════════════════════
+
+  function renderResultThumb(el) {
+    if (!el) return;
+    try {
+      const shot = grabWorkCanvas(360, 0.7);
+      if (!shot || !shot.dataUrl) return;
+      const details = document.createElement('details');
+      details.className = 'ai-result';
+      details.innerHTML = '<summary>查看结果</summary>'
+        + '<img class="thumb" src="' + shot.dataUrl + '" alt="调整结果">';
+      el.appendChild(details);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    } catch (e) { /* 抓图失败不影响对话 */ }
+  }
+
+  // ══════════════════════════════════════════════════════════════════
+  // 附图：点选 / 拖拽 / 粘贴
+  // ══════════════════════════════════════════════════════════════════
+
+  let attachedImage = null;   // { dataUrl, name }
+
+  function setAttached(dataUrl, name) {
+    attachedImage = { dataUrl: dataUrl, name: name || '图片' };
+    if (attachThumb) attachThumb.src = dataUrl;
+    if (attachName) attachName.textContent = attachedImage.name;
+    if (attachPreview) attachPreview.classList.add('show');
+  }
+
+  function clearAttached() {
+    attachedImage = null;
+    if (attachPreview) attachPreview.classList.remove('show');
+    if (attachThumb) attachThumb.removeAttribute('src');
+    if (fileInput) fileInput.value = '';
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      const fr = new FileReader();
+      fr.onload = function () { resolve(fr.result); };
+      fr.onerror = function () { reject(fr.error); };
+      fr.readAsDataURL(file);
+    });
+  }
+
+  async function handleImageFile(file) {
+    if (!file || !file.type || file.type.indexOf('image/') !== 0) return;
+    // 大图先压一下，避免 base64 过大拖慢请求
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const img = new Image();
+      img.onload = function () {
+        const MAX = 1600;
+        const scale = Math.min(1, MAX / Math.max(img.width, img.height));
+        if (scale >= 1) { setAttached(dataUrl, file.name); return; }
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.width * scale);
+        c.height = Math.round(img.height * scale);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        setAttached(c.toDataURL('image/jpeg', 0.86), file.name);
+      };
+      img.onerror = function () { setAttached(dataUrl, file.name); };
+      img.src = dataUrl;
+    } catch (e) {
+      console.warn('[AI Widget] 附图读取失败:', e);
+    }
+  }
+
+  if (attachBtn) attachBtn.addEventListener('click', function () { fileInput && fileInput.click(); });
+  if (fileInput) fileInput.addEventListener('change', function () {
+    if (fileInput.files && fileInput.files[0]) handleImageFile(fileInput.files[0]);
+  });
+  if (attachRemove) attachRemove.addEventListener('click', clearAttached);
+
+  // 拖拽到面板任意位置
+  (function setupDrop() {
+    const target = document.getElementById('ai-widget-panel');
+    if (!target) return;
+    ['dragenter', 'dragover'].forEach(function (ev) {
+      target.addEventListener(ev, function (e) {
+        if (!e.dataTransfer || !e.dataTransfer.types) return;
+        if (Array.prototype.indexOf.call(e.dataTransfer.types, 'Files') === -1) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+        const w = document.getElementById('ai-input-wrap');
+        if (w) w.classList.add('dragover');
+      });
+    });
+    ['dragleave', 'drop'].forEach(function (ev) {
+      target.addEventListener(ev, function () {
+        const w = document.getElementById('ai-input-wrap');
+        if (w) w.classList.remove('dragover');
+      });
+    });
+    target.addEventListener('drop', function (e) {
+      if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files[0]) return;
+      e.preventDefault();
+      handleImageFile(e.dataTransfer.files[0]);
+    });
+  })();
+
+  // 粘贴图片
+  document.addEventListener('paste', function (e) {
+    const panelEl = document.getElementById('ai-widget-panel');
+    if (!panelEl || !panelEl.classList.contains('open')) return;
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type && items[i].type.indexOf('image/') === 0) {
+        const f = items[i].getAsFile();
+        if (f) { e.preventDefault(); handleImageFile(f); return; }
+      }
+    }
+  });
+
   function escapeHtml(value) {
     return String(value).replace(/[&<>"']/g, function(c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   }
 
+  /**
+   * 把命令列表渲染成人类可读的操作轨迹。
+   * 用户不需要看 image.adjustments.hueSaturation 这种 id，需要知道
+   * "AI 自动识别了主体 → 建立蒙版 → 提亮 +20" 这几步。
+   */
   function formatCommandsHtml(commands) {
     if (!commands || !commands.length) return '';
-    let html = '<div class="cmd-list">';
+    // 新形状 { id, params } → 语义步骤
+    const native = commands.filter(function (c) { return c && typeof c.id === 'string' && c.id; });
+    if (native.length) return renderOpsHtml(native);
+    // 旧 Studio 形状 { key, value } 兜底（后端早已只吐原生命令，留个保险）
+    let html = '<div class="ai-ops">';
     for (const cmd of commands) {
-      if (cmd && typeof cmd.id === 'string' && cmd.id) {
-        const params = cmd.params && typeof cmd.params === 'object' ? JSON.stringify(cmd.params) : '{}';
-        html += '<div class="cmd-item"><span class="key">' + escapeHtml(cmd.id) + '</span> <span class="val">' + escapeHtml(params) + '</span></div>';
-        continue;
-      }
       if (cmd && typeof cmd.value === 'number') {
-        html += '<div class="cmd-item"><span class="key">' + escapeHtml(cmd.key) + '</span> = <span class="val">' + cmd.value.toFixed(2) + '</span></div>';
+        html += '<div class="ai-op"><span class="n">·</span>'
+          + '<span class="lbl">' + escapeHtml(cmd.key) + '</span>'
+          + '<span class="val">' + cmd.value.toFixed(2) + '</span></div>';
       }
     }
-    html += '</div>';
-    return html;
+    return html + '</div>';
   }
 
   function handleServerMsg(msg) {
@@ -1172,12 +1504,32 @@
       // Plan B: call /api/parse, no image upload needed
       addMsg('system', '🤖 AI 正在分析指令...');
 
-      // 带上当前画布：后端据此做视觉分析，定位类需求（选区/画笔/蒙版）才可用。
+      // 文档当前状态：图层/蒙版/选区。用户可能刚 Ctrl+Z 或手改过，
+      // 每轮重读才准（AI 不能靠记忆判断"现在是什么样"）。
+      const snap = await inspectDocumentState();
+      renderStateBar(snap);   // 顺手刷新状态条，让用户看到 AI 的"视野"
       const payload = { message: text, tool: currentTool };
-      const shot = grabWorkCanvas();
-      if (shot) {
-        payload.imageBase64 = shot.dataUrl;
-        payload.docSize = { w: shot.width, h: shot.height };
+      if (snap) {
+        payload.docState = snap;
+        const desc = describeState(snap);
+        if (desc) payload.docStateText = desc;
+      }
+
+      // 图像来源优先级：用户附的图 > 当前画布截图。
+      // 用户附图通常是想"照着这张改"或"把这个东西放进去"，比画布更贴需求。
+      if (attachedImage && attachedImage.dataUrl) {
+        payload.imageBase64 = attachedImage.dataUrl;
+        // 附图时 docSize 仍取画布，坐标换算要按画布来
+        const shot0 = grabWorkCanvas();
+        if (shot0) payload.docSize = { w: shot0.width, h: shot0.height };
+        payload.imageSource = 'user-attachment';
+        clearAttached();
+      } else {
+        const shot = grabWorkCanvas();
+        if (shot) {
+          payload.imageBase64 = shot.dataUrl;
+          payload.docSize = { w: shot.width, h: shot.height };
+        }
       }
 
       await baseReady;
@@ -1198,10 +1550,14 @@
 
         const success = await executeCommands(data.commands);
         if (success) {
-          addMsg('system', '✅ 已应用到编辑器，可点 ⟲ 撤销，或按 Ctrl+Z');
+          const okEl = addMsg('system', '✅ 已应用到编辑器（Ctrl+Z 可撤销）');
           if (editorType === 'lightcraft' && lightcraftUnsupported.length) {
             addMsg('system', 'ℹ️ LightCraft 没有对应控件，这几条跳过了：' + lightcraftUnsupported.join('、'));
           }
+          // 抓一张结果缩略图贴在对话里，多轮编辑时能往回翻看
+          setTimeout(function () { renderResultThumb(okEl); }, 450);
+          // 执行后状态变了（图层/蒙版/选区都可能变），刷新状态条
+          setTimeout(function () { refreshStateBar(true); }, 700);
         } else if (editorType === 'lightcraft' && lightcraftUnsupported.length) {
           addMsg('error', '⚠️ LightCraft 没有对应控件，这几条没执行：' + lightcraftUnsupported.join('、') +
             '（能用的有：曝光/对比/高光/阴影/饱和/自然饱和/色温/黑白/清晰度/去雾/锐化/降噪/颗粒/暗角）');
@@ -1227,31 +1583,7 @@
     }
   });
 
-  // ── Reset button ──
-  clearBtn.addEventListener('click', async () => {
-    if (window.__AI_WIDGET_DEBUG) {
-      console.log('[AI Widget][debug] 撤销点击：activeCommands=', activeCommands.length, 'editorType=', editorType);
-    }
-    if (!activeCommands.length) return;
-
-    if (editorType === 'studio' && window.Studio.resetAll) {
-      window.Studio.resetAll();
-      addMsg('system', '⟲ 已重置所有调整');
-    } else if (editorType === 'lightcraft' && hasLightCraft()) {
-      const ok = await undoLightCraft();
-      addMsg('system', ok ? '⟲ 已按步撤销本次调整（与 Ctrl+Z 相同）' : '⟲ 没有可撤销的调整');
-    } else if (editorType === 'photocraft' && hasPhotoCraftAIBridge()) {
-      const ok = await undoPhotoCraft();
-      addMsg('system', ok ? '⟲ 已按步撤销本次调整（与 Ctrl+Z 相同）' : '⟲ 没有可撤销的调整');
-    } else {
-      // Restore original image if available
-      addMsg('system', '⟲ 请手动重置编辑器');
-    }
-    activeCommands = [];
-    presetState.id = null;
-    presetState.steps = 0;
-    markPreset(null);
-  });
+  // ── 撤销交给原生 Ctrl+Z（UI 不重复提供按钮）──
 
   // ── Panel toggle ──
   handle.addEventListener('click', async () => {
@@ -1262,6 +1594,8 @@
     if (panelOpen) {
       placePanel();
       connectWS();
+      // 打开面板就读一次文档状态，让用户立刻看到 AI 的"视野"
+      refreshStateBar(true);
 
       // Detect editor
       const editorName = detectEditor();
@@ -1283,8 +1617,7 @@
         // Enable input
         msgInput.disabled = false;
         sendBtn.disabled = false;
-        clearBtn.disabled = false;
-
+  
         // Show appropriate placeholder
         msgInput.placeholder = editorType === 'studio'
           ? '描述修图需求，如：调亮一点、加暖色调...'
@@ -1627,6 +1960,12 @@
     if (shot) {
       payload.imageBase64 = shot.dataUrl;
       payload.docSize = { w: shot.width, h: shot.height };
+    }
+    const snap = await inspectDocumentState();
+    if (snap) {
+      payload.docState = snap;
+      const desc = describeState(snap);
+      if (desc) payload.docStateText = desc;
     }
     const res = await fetch(API_BASE + '/api/parse', {
       method: 'POST',
@@ -2234,31 +2573,16 @@
   }
 
   function initDrawer() {
-    const tabBtns = document.querySelectorAll('.ai-tabs button');
-    tabBtns.forEach(function (b) {
-      b.addEventListener('click', function () {
-        tabBtns.forEach(function (x) { x.classList.toggle('on', x === b); });
-        document.querySelectorAll('.ai-body').forEach(function (body) {
-          body.hidden = body.dataset.body !== b.dataset.tab;
-        });
-        if (b.dataset.tab === 'preset') paintPresetThumbs();
-        if (b.dataset.tab === 'pose') initPose();
-      });
-    });
-
-    const catBtns = document.querySelectorAll('#ai-cats button');
-    catBtns.forEach(function (b) {
-      b.addEventListener('click', function () {
-        catBtns.forEach(function (x) { x.classList.toggle('on', x === b); });
-        presetState.category = b.dataset.cat;
-        renderPresetGrid();
-      });
-    });
-
-    renderPresetGrid();
-
-    const wrap = document.getElementById('ai-slider-wrap');
-    if (wrap) buildBasicSliders(wrap);
+    // 输入框自适应高度（单行 → 最多 5 行，超过就内部滚动）
+    if (msgInput && msgInput.tagName === 'TEXTAREA') {
+      const autoGrow = function () {
+        msgInput.style.height = 'auto';
+        const h = Math.min(msgInput.scrollHeight, 120);
+        msgInput.style.height = h + 'px';
+      };
+      msgInput.addEventListener('input', autoGrow);
+      autoGrow();
+    }
   }
 
   initDrawer();
