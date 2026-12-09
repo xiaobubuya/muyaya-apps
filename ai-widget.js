@@ -1148,6 +1148,7 @@
   // ── WebSocket ──
   async function connectWS() {
     if (ws && ws.readyState <= 1) return;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     await baseReady;   // 先定好走站内 /ai 还是走隧道，再连
 
     ws = new WebSocket(WS_URL);
@@ -1176,13 +1177,18 @@
 
     ws.onerror = (e) => {
       console.error('[AI Widget] WebSocket error:', e);
+      setStatus('offline', '已断开');
+      // onerror 后通常紧跟 onclose，但为防个别浏览器不触发 onclose，这里也排重连。
+      scheduleReconnect();
     };
   }
 
   function scheduleReconnect() {
-    if (reconnectAttempts >= MAX_RECONNECT) return;
+    // 不再设次数上限：服务端重启后一定会回来，退避封顶 15s 一直重试，
+    // 避免“重启几次就永久显示已断开”。
     reconnectAttempts++;
-    const delay = Math.min(1000 * reconnectAttempts, 10000);
+    const delay = Math.min(1000 * reconnectAttempts, 15000);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       connectWS();
@@ -1193,6 +1199,14 @@
     dot.className = 'dot ' + state;
     statusText.textContent = text;
   }
+
+  // 点状态灯/文字可立即重连（万一卡在“已断开”，手动触发一次）。
+  [dot, statusText].forEach(function (el) {
+    if (!el) return;
+    el.style.cursor = 'pointer';
+    el.title = '点击重连';
+    el.addEventListener('click', function () { reconnectAttempts = 0; setStatus('connecting', '重连中…'); connectWS(); });
+  });
 
   // ── Messages ──
   function addMsg(role, html) {
