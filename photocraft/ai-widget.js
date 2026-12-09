@@ -875,7 +875,32 @@
    * Execute commands — routes to the appropriate execution method.
    * Tries PhotoCraft AI Bridge first, then Studio (legacy), then Canvas 2D fallback.
    */
+  // CAD 执行器：命令走引擎桥 window.execute_command(id, paramsJson)，
+  // 与 PhotoCraft 同形（桥把请求入队，下一帧 Shell::logic() 执行；Promise 不 settle，
+  // 靠 request_repaint 冲刷队列）。CAD 是 2D 绘图命令域（LINE/CIRCLE/RECTANG/ERASE…）。
+  async function executeCadCommands(commands) {
+    if (typeof window.execute_command !== 'function') return false;
+    function submit(id, params) {
+      var p = window.execute_command(id, JSON.stringify(params || {}));
+      if (p && typeof p.catch === 'function') p.catch(function (e) { console.warn('[CAD bridge] rejected:', e && e.message); });
+      if (typeof window.request_repaint === 'function') window.request_repaint();
+    }
+    var applied = 0;
+    for (var i = 0; i < (commands || []).length; i++) {
+      var cmd = commands[i];
+      if (cmd && typeof cmd.id === 'string' && cmd.id) {
+        submit(cmd.id, (cmd.params && typeof cmd.params === 'object') ? cmd.params : {});
+        applied++;
+      }
+    }
+    return applied > 0;
+  }
+
   async function executeCommands(commands) {
+    // CAD：走引擎命令桥 execute_command（2D 绘图命令域）。
+    if (editorType === 'cadcraft') {
+      return await executeCadCommands(commands);
+    }
     // 0. LightCraft：它有自己的 develop.set，别走 Canvas 降级（那是给 Studio 的）
     if (editorType === 'lightcraft' && hasLightCraft()) {
       return await executeLightCraftCommands(commands);
