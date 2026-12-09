@@ -1629,7 +1629,19 @@
         if (!data) continue;
         let obj; try { obj = JSON.parse(data); } catch (e) { continue; }
         if (ev === 'status') { if (onStatus) onStatus(obj.text || ''); }
-        else if (ev === 'delta') { deltaText += (obj.text || ''); if (onStatus) onStatus(deltaText); }
+        else if (ev === 'delta') {
+          deltaText += (obj.text || '');
+          var disp;
+          // light 走直连 LLM，delta 是原始 JSON 分片：边流边抽 explanation 展示；
+          // 抽到前显示“生成中…”。photo/cad 的 delta 已是后端抽好的干净文本，原样显示。
+          if (deltaText.trim().charAt(0) === '{') {
+            var m = deltaText.match(/"explanation"\s*:\s*"((?:[^"\\]|\\.)*)/);
+            disp = m ? m[1].replace(/\\n/g, ' ').replace(/\\"/g, '"') : '生成中…';
+          } else {
+            disp = deltaText;
+          }
+          if (onStatus) onStatus(disp);
+        }
         else if (ev === 'result') { result = obj; }
         else if (ev === 'error') { throw new Error(obj.message || '解析失败'); }
       }
