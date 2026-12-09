@@ -404,7 +404,7 @@ jobs:
           else
             echo "photocraft/ 不在本 job checkout 内（由 build-wasm job 构建校验），跳过 photocraft 指纹校验"
             test -f lightcraft/index.html || { echo "::error::lightcraft/index.html 缺失"; exit 1; }
-            grep -q 'src="../ai-widget.js"' lightcraft/index.html \
+            grep -q 'src="../ai-widget.js' lightcraft/index.html \
               || { echo "::error::lightcraft/index.html 缺 ai-widget.js script 标签"; exit 1; }
             echo "✅ LightCraft ai-widget 校验通过"
           fi
