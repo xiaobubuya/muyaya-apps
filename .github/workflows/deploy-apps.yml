@@ -431,3 +431,43 @@ jobs:
       - name: Already up to date
         if: steps.decide.outputs.update_lc == 'false'
         run: echo "✅ Already up to date (lightcraft=${{ steps.versions.outputs.lc_tag }})"
+
+  # ── 上线：把本 workflow 构建的 Photo/Light 产物反向 rsync 推送到生产服务器 ──
+  # 只推 photocraft/lightcraft（cadcraft 由 deploy-cadcraft.yml 自己推，避免误推过期产物）。
+  deploy-server:
+    name: 推送上线到生产服务器 (Photo/Light)
+    needs: [build-wasm, deploy-web-apps]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: 取最新 main（含刚提交的产物）
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin main
+          git reset --hard origin/main
+      - name: 配置部署 SSH 密钥
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_SSH_KEY" || { echo '::error::缺少 secret DEPLOY_SSH_KEY'; exit 1; }
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 120.48.86.101 >> ~/.ssh/known_hosts 2>/dev/null
+      - name: rsync Photo/Light 到 /var/www
+        run: |
+          set -euo pipefail
+          SSH='ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new'
+          rsync -az --delete -e "$SSH" --exclude 'fonts/' --exclude 'fonts-cn/' --exclude 'app/' --exclude '*.gz' --exclude '*.br' --exclude '.DS_Store' photocraft/ webdeploy@120.48.86.101:/var/www/photocraft/
+          rsync -az --delete -e "$SSH" --exclude 'ai-widget.js' --exclude '*.gz' --exclude '*.br' --exclude '.DS_Store' lightcraft/ webdeploy@120.48.86.101:/var/www/lightcraft/
+          scp -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new ai-widget.js webdeploy@120.48.86.101:/var/www/photocraft/ai-widget.js
+          scp -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new ai-widget.js webdeploy@120.48.86.101:/var/www/lightcraft/ai-widget.js
+      - name: 上线后重做压缩 + 自检
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new webdeploy@120.48.86.101 'bash /usr/local/bin/muyaya-apps-postdeploy'
+          curl -sf https://muyaya.world/photocraft/ >/dev/null && echo 'photocraft 200 OK'

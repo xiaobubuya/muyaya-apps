@@ -233,3 +233,38 @@ jobs:
           git commit -m "chore: update CADCraft WASM with AI Bridge (run #${GITHUB_RUN_NUMBER})"
           git push
           echo "=== CADCraft build committed ==="
+
+  # ── 上线：把本 workflow 构建的 CADCraft 产物反向 rsync 推送到生产服务器 ──
+  deploy-server:
+    name: 推送上线到生产服务器 (CADCraft)
+    needs: [build-wasm]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: 取最新 main（含刚提交的 cadcraft 产物）
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin main
+          git reset --hard origin/main
+      - name: 配置部署 SSH 密钥
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_SSH_KEY" || { echo '::error::缺少 secret DEPLOY_SSH_KEY'; exit 1; }
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 120.48.86.101 >> ~/.ssh/known_hosts 2>/dev/null
+      - name: rsync CADCraft 到 /var/www
+        run: |
+          set -euo pipefail
+          rsync -az --delete -e 'ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new' --exclude '*.gz' --exclude '*.br' --exclude '.DS_Store' cadcraft/ webdeploy@120.48.86.101:/var/www/cadcraft/
+      - name: 上线后重做压缩 + 自检
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new webdeploy@120.48.86.101 'bash /usr/local/bin/muyaya-apps-postdeploy'
+          curl -sf https://muyaya.world/cadcraft/ >/dev/null && echo 'cadcraft 200 OK'
