@@ -25,7 +25,7 @@ name: Deploy Apps (PhotoCraft build → LightCraft auto-deploy)
 
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 16 * * *"   # 每天北京时间 00:00（UTC 16:00）
   workflow_dispatch:
     inputs:
       commit:

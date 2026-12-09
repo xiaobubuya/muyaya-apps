@@ -303,13 +303,13 @@ const queueProcessing = `        // AI Bridge: process queued commands from JS
             if tick % 12 == 0 {
                 let mut parts: Vec<String> = Vec::new();
                 if let Ok(v) = self.app.session.execute("layer.list", serde_json::json!({"flat": true})) {
-                    parts.push(format!("\"layers\":{}", v));
+                    parts.push(format!("\\"layers\\":{}", v));
                 }
                 if let Ok(v) = self.app.session.execute("select.toWorkPath", serde_json::json!({"tolerance": 2})) {
-                    parts.push(format!("\"selection\":{}", v));
+                    parts.push(format!("\\"selection\\":{}", v));
                 }
                 if let Ok(v) = self.app.session.execute("document.inspect", serde_json::json!({})) {
-                    parts.push(format!("\"document\":{}", v));
+                    parts.push(format!("\\"document\\":{}", v));
                 }
                 let snap = if parts.is_empty() { String::new() } else { format!("{{{}}}", parts.join(",")) };
                 *STATE_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = snap;
