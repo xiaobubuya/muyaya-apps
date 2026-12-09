@@ -1181,7 +1181,7 @@
     try { ws.send(JSON.stringify({ type: 'agent_inspect_result', reqId: msg.reqId, data })); }
     catch (e) { console.warn('[AI Widget] agent_inspect reply failed:', e && e.message); }
   }
-  // agent 主动执行一条引擎命令（act）：立即作用到画布，回引擎结果。
+  // agent 主动执行引擎命令（act）：支持单条 {id,params} 或批量 {commands:[...]}，立即作用到画布。
   async function handleAgentExecute(msg) {
     var b = (window.wasmBindings && typeof window.wasmBindings === 'object') ? window.wasmBindings : {};
     var exec = (typeof window.execute_command === 'function') ? window.execute_command
@@ -1191,12 +1191,17 @@
     var out = { ok: false };
     try {
       if (!exec) throw new Error('引擎 execute_command 不可用');
-      var p = exec(msg.id, JSON.stringify(msg.params || {}));
-      if (p && typeof p.then === 'function') {
-        try { var r = await p; out = { ok: true, result: (typeof r === 'string' ? r : JSON.stringify(r)) }; }
-        catch (e) { out = { ok: true, note: '已下发（结果异步/不 settle）' }; }
-      } else { out = { ok: true }; }
+      var list = Array.isArray(msg.commands) ? msg.commands : [{ id: msg.id, params: msg.params || {} }];
+      var applied = 0, errors = [];
+      for (var i = 0; i < list.length; i++) {
+        var c = list[i];
+        if (!c || typeof c.id !== 'string' || !c.id) continue;
+        try { var p = exec(c.id, JSON.stringify(c.params || {})); if (p && typeof p.catch === 'function') p.catch(function () {}); applied++; }
+        catch (e) { errors.push(c.id + ':' + (e && e.message)); }
+      }
       if (rp) rp();
+      out = { ok: errors.length === 0, applied: applied };
+      if (errors.length) out.errors = errors;
     } catch (e) { out = { ok: false, error: (e && e.message) || 'execute failed' }; }
     try { ws.send(JSON.stringify({ type: 'agent_execute_result', reqId: msg.reqId, data: out })); }
     catch (e) { console.warn('[AI Widget] agent_execute reply failed:', e && e.message); }
