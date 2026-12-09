@@ -6,9 +6,137 @@
   <title>CADCraft</title>
   
 <script type="module">
-import init, * as bindings from './cadcraft-web-432114a79e63a8b3.js';
+import init, * as bindings from './cadcraft-web-c7a28bb09a2dfa58.js';
 
-const wasm = await init({ module_or_path: './cadcraft-web-f010c14612dc72de_bg.wasm' });
+// ---------------------------------------------------------------------------
+// 加载进度（2026-12-01）：46MB 的 wasm，原来只有一句 "Loading CADCraft…"。
+// 自己把 wasm 流式下下来、统计速度/剩余时间，再包成 Response 交给 init()，
+// 下游（window.wasmBindings、TrunkApplicationStarted）完全不变。
+//
+// 分母不用 Content-Length：线上 nginx 用 brotli_static 发 .br（压缩后约 11MB），
+// 而 response.body 读出来是解压后的 46MB，拿 Content-Length 当分母会冲到 400%。
+// 所以用解压后大小作参考值；参考值过时（wasm 换版本）就自适应放大，进度最多停在 99%。
+//
+// 降级：body 不支持 getReader() 或下载报错时，退回原来的 init({module_or_path: URL})。
+// ---------------------------------------------------------------------------
+const WASM_URL = './cadcraft-web-556efb965c2ce123_bg.wasm';
+const WASM_BYTES = 48346605; // 解压后的大小（线上 .br 只有约 11MB）
+
+const ccUi = {
+  root: document.getElementById('cadcraft_loading'),
+  track: document.getElementById('cc_progress_track'),
+  fill: document.getElementById('cc_progress_fill'),
+  text: document.getElementById('cc_progress_text'),
+};
+
+const mb = (n) => (n / 1048576).toFixed(1);
+let got = 0;
+let total = WASM_BYTES;
+let stage = 'download';   // download → compile
+let samples = [];         // 每 500ms 采一次 {t, got}，速度取最近 3 段平均
+let lastChunk = 0;
+
+function ccSpeed() {
+  if (samples.length < 2) return 0;
+  const a = samples[0], b = samples[samples.length - 1];
+  const dt = (b.t - a.t) / 1000;
+  return dt > 0 ? (b.got - a.got) / dt : 0;
+}
+
+function ccRender() {
+  if (!ccUi.fill || !ccUi.text) return;
+  if (stage === 'compile') {
+    ccUi.fill.style.width = '100%';
+    if (ccUi.track) ccUi.track.setAttribute('aria-valuenow', '100');
+    ccUi.text.textContent = '下载完成，正在编译 WebAssembly 模块…（46MB，首次编译要几秒）';
+    return;
+  }
+  const frac = total > 0 ? Math.min(got / total, 0.995) : 0;
+  ccUi.fill.style.width = (frac * 100).toFixed(1) + '%';
+  if (ccUi.track) ccUi.track.setAttribute('aria-valuenow', String(Math.round(frac * 100)));
+  const sp = ccSpeed();
+  let line = total > 0 ? `${mb(got)} / ${mb(total)} MB` : `${mb(got)} MB`;
+  if (sp > 0.05) {
+    const left = Math.max(0, total - got) / sp;
+    if (ccFromCache) {
+
+      line += ' · 从浏览器缓存读取（未走网络，无流量）';
+
+    } else {
+
+      line += ` · ${(sp / 1048576).toFixed(1)} MB/s · 预计剩余 ${left < 1 ? '不到 1' : Math.ceil(left)} 秒 · 会存入浏览器缓存，下次免下载`;
+
+    }
+  }
+  if (lastChunk && performance.now() - lastChunk > 12000) line += ' · 12 秒没有新数据，连接可能卡住了';
+  ccUi.text.textContent = line;
+}
+
+const ccTick = setInterval(() => {
+  if (stage !== 'download') return;
+  samples.push({ t: performance.now(), got });
+  if (samples.length > 4) samples.shift(); // 4 个采样点 = 3 段 ≈ 1.5 秒
+  ccRender();
+}, 500);
+
+
+// ── 来自缓存？ ──────────────────────────────────────────────────────────
+// 重复访问时 wasm 已在浏览器 HTTP 缓存里，读的是本地副本，没有网络下载。
+// 但进度条照样动、照样算"速度"，用户会误以为在下东西。用 only-if-cached 探一次
+// （同源可用）：命中就复用这个 response 并标记缓存，界面改成"从浏览器缓存读取"，
+// 不再显示 MB/s 与预计剩余。
+let ccFromCache = true;
+let ccSawNetwork = false;
+async function ccFetchTracked(url) {
+  if (!ccSawNetwork) {
+    try {
+      const probe = await fetch(url, { cache: 'only-if-cached', mode: 'same-origin' });
+      if (probe.ok) return probe;
+    } catch (e) { /* 未命中缓存：only-if-cached 会 reject，属正常 */ }
+  }
+  ccFromCache = false;
+  ccSawNetwork = true;
+  return await fetch(url);
+}
+
+async function ccDownload() {
+  // 复用 <link rel=preload as=fetch integrity=…> 的预加载，避免下两遍 46MB。
+  const res = await ccFetchTracked(WASM_URL);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  if (!res.body || typeof res.body.getReader !== 'function') return res; // 老浏览器：交给 init 走原路
+  const cl = Number(res.headers.get('content-length')) || 0;
+  total = Math.max(cl, WASM_BYTES);
+  const reader = res.body.getReader();
+  const chunks = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value || !value.byteLength) continue;
+    chunks.push(value);
+    got += value.byteLength;
+    if (got > total) total = Math.ceil(got * 1.02);
+    lastChunk = performance.now();
+  }
+  const bytes = new Uint8Array(got);
+  let off = 0;
+  for (const c of chunks) { bytes.set(c, off); off += c.byteLength; }
+  chunks.length = 0;
+  stage = 'compile';
+  ccRender();
+  return new Response(bytes, { status: 200, headers: { 'Content-Type': 'application/wasm' } });
+}
+
+let wasmInput = WASM_URL;
+try {
+  wasmInput = await ccDownload();
+} catch (e) {
+  console.warn('[load] 带进度的下载失败，回退到普通加载：', e);
+  stage = 'download';
+  if (ccUi.text) ccUi.text.textContent = '下载失败，正在重试…';
+}
+clearInterval(ccTick);
+
+const wasm = await init({ module_or_path: wasmInput });
 
 
 window.wasmBindings = bindings;
@@ -21,12 +149,25 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #22282f; }
     #cadcraft_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
     #cadcraft_loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
-      color: #b8b8b8; font: 14px system-ui, sans-serif; pointer-events: none; }
+      padding: 0 16px; text-align: center; color: #b8b8b8; font: 14px system-ui, sans-serif; pointer-events: none; }
+    #cadcraft_loading p { margin: 0 0 8px; max-width: 440px; line-height: 1.5; }
+    /* 加载进度条（2026-12-01） */
+    #cc_progress_track { width: min(360px, 76vw); height: 6px; margin: 4px 0 10px; border-radius: 3px;
+      background: rgba(255, 255, 255, 0.14); overflow: hidden; }
+    #cc_progress_fill { width: 0%; height: 100%; border-radius: 3px; background: #d4d4d4; transition: width 0.2s linear; }
+    #cc_progress_text { color: #9a9a9a; font-size: 13px; font-variant-numeric: tabular-nums; }
   </style>
-<link rel="modulepreload" href="./cadcraft-web-432114a79e63a8b3.js" crossorigin="anonymous" integrity="sha384-gSNAdxmE0HF3Mcd0KpJ4808jpwOcBWGMT/fnTism/DIEUC2E9SCjaL7sY3HvuBMI"><link rel="modulepreload" href="./snippets/eframe-d31a8450ea12dfc1/inline0.js" crossorigin="anonymous" integrity="sha384-uPZQ72BwgZ4v7Km6+UIFbkDDlt7ShGEsAVEHVN/+wZSGFhItJZB83iKMFQXauTSs"><link rel="preload" href="./cadcraft-web-f010c14612dc72de_bg.wasm" crossorigin="anonymous" integrity="sha384-gEdP7bnRnGbVgyLhETfh5v/8wK8LhZcpOu3eXR5uDOIAYaqt0VUx4rrzmZQkYN7z" as="fetch" type="application/wasm"></head>
+<link rel="modulepreload" href="./cadcraft-web-c7a28bb09a2dfa58.js" crossorigin="anonymous"><link rel="modulepreload" href="./snippets/eframe-d31a8450ea12dfc1/inline0.js" crossorigin="anonymous" integrity="sha384-uPZQ72BwgZ4v7Km6+UIFbkDDlt7ShGEsAVEHVN/+wZSGFhItJZB83iKMFQXauTSs"></head>
 <body>
   <canvas id="cadcraft_canvas"></canvas>
-  <div id="cadcraft_loading">Loading CADCraft&hellip;</div>
+  <div id="cadcraft_loading">
+    <p>Loading CADCraft&hellip;</p>
+    <div id="cc_progress_track" role="progressbar" aria-label="CADCraft 引擎下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div id="cc_progress_fill"></div>
+    </div>
+    <p id="cc_progress_text">正在连接服务器…</p>
+  </div>
+  <script src="ai-widget.js"></script>
 <script src="cad-font-boot.js"></script>
 </body>
 </html>
