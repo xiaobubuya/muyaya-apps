@@ -191,6 +191,8 @@ jobs:
             echo "  模板替换: wasm=$WASM_NAME js=$JS_NAME"
             sed -e "s/__WASM_FILE__/$WASM_NAME/g" -e "s/__JS_FILE__/$JS_NAME/g" \
               templates/cadcraft-index.template.html > cadcraft/index.html
+            WASM_BYTES=$(stat -c %s "cadcraft/$WASM_NAME")
+            sed -i "s/const WASM_BYTES = [0-9]*;/const WASM_BYTES = $WASM_BYTES;/" cadcraft/index.html
             grep -q 'cc_progress_text' cadcraft/index.html \
               || { echo "::error::index.html 缺进度条（模板替换失败）"; exit 1; }
             grep -q "$WASM_NAME" cadcraft/index.html \
