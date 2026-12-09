@@ -112,24 +112,31 @@ fn web_has_cjk() -> bool {
 `
   theme = anchorReplace(theme, fontsAnchor, registry + fontsAnchor, 'install_fonts 前置')
 
-  // 1b. install_fonts 里，在 added.extend(embedded_ui_faces ...) 之后加 wasm 分支的注册字体
-  const embeddedAnchor = `    let embedded: Vec<_> = cadcraft_fonts::CRAFT_FONTS.iter().collect();`
-  const webFontsBlock = `    // AI Bridge: 页面注入的界面字体（Web 构建的中文界面靠它）。
-    // 放在 embedded 之前收集，后面统一 push 到字体链尾部当兜底。
-    #[cfg(target_arch = "wasm32")]
+  // 1b. install_fonts_for 的 wasm 分支：把页面注入的界面字体并入 fonts 后再 load。
+  //     上游已把装字体入口从 install_fonts 改成 install_fonts_for(ctx,language,names)，
+  //     install_fonts 现在只在测试里用，所以注入必须落在 install_fonts_for。
+  const wasmLoadAnchor = `    #[cfg(target_arch = "wasm32")]
+    let _ = names;`
+  const webInject = `    #[cfg(target_arch = "wasm32")]
     {
+        let _ = names;
+        // AI Bridge: 注入页面运行时注册的界面字体（Web 构建无系统字体，中文界面靠它）。
         let registered: Vec<(String, std::sync::Arc<[u8]>)> = {
-            let fonts = WEB_UI_FONTS.lock().unwrap_or_else(|e| e.into_inner());
-            fonts.iter().map(|(n, b)| (format!("web-{n}"), b.clone())).collect()
+            let f = WEB_UI_FONTS.lock().unwrap_or_else(|e| e.into_inner());
+            f.iter().map(|(n, b)| (format!("web-{n}"), b.clone())).collect()
         };
-        added.extend(
-            registered
-                .into_iter()
-                .map(|(name, bytes)| (name, std::sync::Arc::new(egui::FontData::from_owned(bytes.to_vec())))),
-        );
-    }
-` + embeddedAnchor
-  theme = anchorReplace(theme, embeddedAnchor, webFontsBlock, 'embedded_ui_faces 前置')
+        for (name, bytes) in registered {
+            fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes.to_vec())));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                if let Some(fam) = fonts.families.get_mut(&family) {
+                    fam.push(name.clone());
+                } else {
+                    fonts.families.insert(family, vec![name.clone()]);
+                }
+            }
+        }
+    }`
+  theme = anchorReplace(theme, wasmLoadAnchor, webInject, 'install_fonts_for wasm 注入')
 
   // 1c. can_show：zh 直接放行
   //
@@ -174,20 +181,26 @@ if (fs.existsSync(libPath)) {
     if (!lib.includes(initAnchor)) fatal('lib.rs 里找不到 fonts_language: None 初始化')
     lib = lib.replace(initAnchor, initAnchor + '\n            fonts_rev: 0,')
 
-    // 判断条件
-    const condAnchor = `        if self.fonts_language != Some(language) {
-            drawing_fonts::install(ctx);
-            theme::install_fonts(ctx, language);
+    // 判断条件（上游已改为 install_fonts_for + fonts_names 结构）
+    const condAnchor = `        if self.fonts_language != Some(language) || self.fonts_names != Some(names) {
+            if self.fonts_language != Some(language) {
+                drawing_fonts::install(ctx);
+            }
+            theme::install_fonts_for(ctx, language, names.0);
             self.fonts_language = Some(language);
+            self.fonts_names = Some(names);
         }`
     const condNew = `        let web_rev = theme::web_fonts_rev();
-        if self.fonts_language != Some(language) || self.fonts_rev != web_rev {
-            drawing_fonts::install(ctx);
-            theme::install_fonts(ctx, language);
+        if self.fonts_language != Some(language) || self.fonts_names != Some(names) || self.fonts_rev != web_rev {
+            if self.fonts_language != Some(language) {
+                drawing_fonts::install(ctx);
+            }
+            theme::install_fonts_for(ctx, language, names.0);
             self.fonts_language = Some(language);
+            self.fonts_names = Some(names);
             self.fonts_rev = web_rev;
         }`
-    if (!lib.includes(condAnchor)) fatal('lib.rs 里找不到 fonts_language 判断块')
+    if (!lib.includes(condAnchor)) fatal('lib.rs 里找不到 fonts_language/fonts_names 判断块')
     lib = lib.replace(condAnchor, condNew)
 
     fs.writeFileSync(libPath, lib)

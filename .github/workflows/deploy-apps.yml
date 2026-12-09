@@ -24,18 +24,12 @@ name: Deploy Apps (PhotoCraft build → LightCraft auto-deploy)
 # protect-photocraft-wasm.yml 作为独立绊线保留，不部署、只校验。
 
 on:
-  schedule:
-    - cron: "0 16 * * *"   # 每天北京时间 00:00（UTC 16:00）
   workflow_dispatch:
     inputs:
       commit:
         description: 'PhotoCraft source commit SHA to build (optional, defaults to upstream main)'
         required: false
         default: 'main'
-  push:
-    paths:
-      - '.github/workflows/deploy-apps.yml'
-      - 'apply-bridge.js'
 
 permissions:
   contents: write

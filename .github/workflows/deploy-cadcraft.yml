@@ -14,8 +14,6 @@ name: Deploy CADCraft (build WASM with AI Bridge → commit to repo)
 #      用 `if [ -f ... ]` 容错跳过；脚本到位后无需改本文件。
 
 on:
-  schedule:
-    - cron: "0 16 * * *"   # 每天北京时间 00:00（UTC 16:00）跟随上游
   workflow_dispatch:
     inputs:
       commit:
