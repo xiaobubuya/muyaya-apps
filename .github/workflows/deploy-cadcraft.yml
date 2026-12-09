@@ -216,6 +216,16 @@ jobs:
           grep -q 'cad-font-boot.js' cadcraft/index.html \
             || { echo "::error::cad-font-boot.js 未注入 index.html"; exit 1; }
           echo "ok: cad-font-boot.js 已就位并注入"
+          # AI 助手组件：CAD 模板 index.html 含 <script src="ai-widget.js">，
+          # 必须把组件一起放进 cadcraft/，否则上线后加载不到（rsync --delete 会删掉线上临时副本）。
+          if [ -f ai-widget.js ]; then
+            cp ai-widget.js cadcraft/ai-widget.js
+            grep -q 'src="ai-widget.js"' cadcraft/index.html \
+              || sed -i 's#</body>#<script src="ai-widget.js"></script>\n</body>#' cadcraft/index.html
+            echo "ok: ai-widget.js 已就位并注入"
+          else
+            echo "::warning::ai-widget.js 不存在，跳过（CAD 页面无 AI 助手）"
+          fi
 
           echo "=== Deployed files ==="
           ls -la cadcraft/

@@ -1045,15 +1045,15 @@
   // 无悬浮球：抽屉收起时用右侧竖条手柄唤起
   const handle = document.createElement('button');
   handle.id = 'ai-widget-handle';
-  handle.title = '展开 AI 修图';
-  handle.innerHTML = '<span>AI 修图</span>';
+  handle.title = '展开 AI 助手';
+  handle.innerHTML = '<span>AI 助手</span>';
   document.body.appendChild(handle);
 
   const panel = document.createElement('div');
   panel.id = 'ai-widget-panel';
   panel.innerHTML = `
     <div id="ai-widget-header">
-      <span class="title"><span class="mark"></span>AI 修图</span>
+      <span class="title"><span class="mark"></span>AI 助手</span>
       <span class="status"><span class="dot" id="ai-widget-dot"></span><span id="ai-widget-status-text">连接中</span></span>
       <button id="ai-widget-close" title="收起">⟩</button>
     </div>
@@ -1071,7 +1071,7 @@
     </div>
 
     <div id="ai-widget-messages">
-      <div class="msg system">直接描述想要的效果，AI 会在编辑器里实时调整</div>
+      <div class="msg system">直接描述你想要的效果，AI 助手会在编辑器里实时执行</div>
     </div>
 
     <!-- 附图预览（选中文件后出现在输入框上方）-->
@@ -1083,7 +1083,7 @@
 
     <div id="ai-widget-input">
       <div id="ai-input-wrap">
-        <textarea id="ai-msg-input" rows="1" placeholder="描述修图需求…" disabled></textarea>
+        <textarea id="ai-msg-input" rows="1" placeholder="描述你的需求…" disabled></textarea>
         <button id="ai-attach-btn" title="附图（也可拖拽或粘贴）">📎</button>
         <button id="ai-send-btn" disabled>↑</button>
       </div>
@@ -1489,6 +1489,42 @@
     }
   }
 
+  // ── CAD 命令清单（前端实时从引擎取，喂给后端做候选/校验）──
+  // CAD 命令域与 photo/light 完全不同，且没有服务端 CLI。上游 CAD 引擎在启动时会
+  // 注入 window.cadcraft（craft_web_api PageApi），其 commands() 走 engine.commands，
+  // 返回真实 CAD 命令清单。这里取回来缓存，随 /api/parse 上传给后端。
+  let cadCommandsCache = null;
+  async function ensureCadCommands(force) {
+    if (editorType !== 'cadcraft') return null;
+    if (cadCommandsCache && !force) return cadCommandsCache;
+    const waitApi = async function () {
+      for (let i = 0; i < 40; i++) {
+        if (window.cadcraft && typeof window.cadcraft.commands === 'function') return true;
+        await new Promise(function (r) { setTimeout(r, 100); });
+      }
+      return false;
+    };
+    if (!(await waitApi())) return null;
+    try {
+      const list = await window.cadcraft.commands();
+      const arr = Array.isArray(list) ? list
+        : (list && Array.isArray(list.commands) ? list.commands : []);
+      const norm = arr
+        .filter(function (c) { return c && typeof c.id === 'string' && c.id; })
+        .map(function (c) {
+          return {
+            id: c.id,
+            label: typeof c.label === 'string' ? c.label : '',
+            menu: c.menu || [],
+            aliases: c.aliases || [],
+            params: typeof c.params === 'string' ? c.params : (c.params ? JSON.stringify(c.params) : ''),
+          };
+        });
+      if (norm.length) { cadCommandsCache = norm; return norm; }
+      return null;
+    } catch (e) { return null; }
+  }
+
   // ── Send (Plan B: parse only, no upload) ──
   async function send() {
     if (isProcessing) return;
@@ -1509,6 +1545,7 @@
       const snap = await inspectDocumentState();
       renderStateBar(snap);   // 顺手刷新状态条，让用户看到 AI 的"视野"
       const payload = { message: text, tool: currentTool };
+      if (currentTool === 'cadcraft') { const cc = await ensureCadCommands(); if (cc) payload.commands = cc; }
       if (snap) {
         payload.docState = snap;
         const desc = describeState(snap);
@@ -1620,8 +1657,8 @@
   
         // Show appropriate placeholder
         msgInput.placeholder = editorType === 'studio'
-          ? '描述修图需求，如：调亮一点、加暖色调...'
-          : '描述修图需求...';
+          ? '描述你的需求，如：调亮一点、加暖色调、画个房子...'
+          : '描述你的需求...';
       } else {
         addMsg('system', '⚠️ 未检测到编辑器，请先打开 PhotoCraft 或 LightCraft 页面');
       }
@@ -1956,6 +1993,7 @@
   async function requestParse(message) {
     await baseReady;
     const payload = { message: message, tool: currentTool };
+    if (currentTool === 'cadcraft') { const cc = await ensureCadCommands(); if (cc) payload.commands = cc; }
     const shot = grabWorkCanvas(1024);
     if (shot) {
       payload.imageBase64 = shot.dataUrl;
