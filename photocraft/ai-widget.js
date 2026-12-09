@@ -1587,24 +1587,28 @@
       return false;
     };
     if (!(await waitApi())) return null;
-    try {
-      const list = await window.cadcraft.commands();
-      const arr = Array.isArray(list) ? list
-        : (list && Array.isArray(list.commands) ? list.commands : []);
-      const norm = arr
-        .filter(function (c) { return c && typeof c.id === 'string' && c.id; })
-        .map(function (c) {
-          return {
-            id: c.id,
-            label: typeof c.label === 'string' ? c.label : '',
-            menu: c.menu || [],
-            aliases: c.aliases || [],
-            params: typeof c.params === 'string' ? c.params : (c.params ? JSON.stringify(c.params) : ''),
-          };
-        });
-      if (norm.length) { cadCommandsCache = norm; return norm; }
-      return null;
-    } catch (e) { return null; }
+    // 引擎刚起时 commands() 可能返回空数组——重试到非空再缓存，最多 ~4s。
+    for (let attempt = 0; attempt < 12; attempt++) {
+      try {
+        const list = await window.cadcraft.commands();
+        const arr = Array.isArray(list) ? list
+          : (list && Array.isArray(list.commands) ? list.commands : []);
+        const norm = arr
+          .filter(function (c) { return c && typeof c.id === 'string' && c.id; })
+          .map(function (c) {
+            return {
+              id: c.id,
+              label: typeof c.label === 'string' ? c.label : '',
+              menu: c.menu || [],
+              aliases: c.aliases || [],
+              params: typeof c.params === 'string' ? c.params : (c.params ? JSON.stringify(c.params) : ''),
+            };
+          });
+        if (norm.length) { cadCommandsCache = norm; return norm; }
+      } catch (e) { /* 引擎未就绪，重试 */ }
+      await new Promise(function (r) { setTimeout(r, 350); });
+    }
+    return null;
   }
 
   // ── CAD 工程图结构化数据（drawing.inspect，比截图小且精确）──
