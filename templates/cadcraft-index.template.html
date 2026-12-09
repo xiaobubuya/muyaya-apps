@@ -140,6 +140,7 @@ const wasm = await init({ module_or_path: wasmInput });
 
 
 window.wasmBindings = bindings;
+(function(){var b=window.wasmBindings;if(!b)return;["execute_command","has_session","request_repaint"].forEach(function(k){if(typeof b[k]==="function")window[k]=b[k];});})();
 
 
 dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
