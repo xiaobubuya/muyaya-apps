@@ -381,7 +381,8 @@ jobs:
           sed -i 's|<script[^>]*src="[^"]*ai-widget\.js"[^>]*>[[:space:]]*<\/script>||g' lightcraft/index.html
           sed -i 's#</body>#<script src="../ai-widget.js"></script>\n</body>#' lightcraft/index.html \
             || { echo "::error::ai-widget.js script 标签注入失败"; exit 1; }
-          grep -q 'src="../ai-widget.js"' lightcraft/index.html \
+          sed -i "s#\.\./ai-widget\.js\"#../ai-widget.js?v=\${GITHUB_RUN_NUMBER}\"#g" lightcraft/index.html
+          grep -q 'src="../ai-widget.js' lightcraft/index.html \
             || { echo "::error::ai-widget.js 没注入进 lightcraft/index.html"; exit 1; }
           test -f ai-widget.js || { echo "::error::根目录 ai-widget.js 缺失"; exit 1; }
           echo "  Injected <script src=\"../ai-widget.js\"></script>"
