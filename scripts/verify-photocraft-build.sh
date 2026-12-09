@@ -131,7 +131,7 @@ echo "=== 5. index.html 的 shim 与 script 标签 ==="
 [ -f photocraft/index.html ] || fail "缺 photocraft/index.html"
 grep -q 'window\.photocraft' photocraft/index.html \
   || fail "photocraft/index.html 缺 AI Bridge shim（window.photocraft）"
-grep -q 'src="ai-widget.js"' photocraft/index.html \
+grep -q 'src="ai-widget.js' photocraft/index.html \
   || fail "photocraft/index.html 缺 <script src=\"ai-widget.js\">"
 ok "photocraft/index.html: shim + script 标签都在"
 
@@ -140,7 +140,7 @@ ok "photocraft/index.html: shim + script 标签都在"
 # 不能因为 job2 还没跑就判 PhotoCraft 构建失败（否则鸡生蛋：job1 挂 → job2 永不跑）。
 # 所以：lightcraft/ 在场才校验它的 script 标签，不在场就跳过（job2 会补上）。
 if [ -f lightcraft/index.html ]; then
-  grep -q 'src="\.\./ai-widget.js"' lightcraft/index.html \
+  grep -q 'src="\.\./ai-widget.js' lightcraft/index.html \
     || fail "lightcraft/index.html 缺 <script src=\"../ai-widget.js\">"
   ok "lightcraft/index.html: script 标签在"
 else

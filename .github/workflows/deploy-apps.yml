@@ -210,7 +210,9 @@ jobs:
           sed -i 's|<script[^>]*src="[^"]*ai-widget\.js"[^>]*>[[:space:]]*<\/script>||g' photocraft/index.html
           sed -i 's#</body>#<script src="ai-widget.js"></script>\n</body>#' photocraft/index.html \
             || { echo "::error::ai-widget.js script 标签注入失败"; exit 1; }
-          grep -q 'src="ai-widget.js"' photocraft/index.html || { echo "::error::ai-widget.js 没注入进 index.html"; exit 1; }
+          # 给组件引用加版本号，防浏览器 immutable 缓存卡旧版（每次构建 URL 变化）
+          sed -i "s#ai-widget\.js\"#ai-widget.js?v=${GITHUB_RUN_NUMBER}\"#g" photocraft/index.html
+          grep -q 'src="ai-widget.js' photocraft/index.html || { echo "::error::ai-widget.js 没注入进 index.html"; exit 1; }
           echo "  Copied ai-widget.js + injected <script> tag"
 
           echo "=== Deployed files ==="
