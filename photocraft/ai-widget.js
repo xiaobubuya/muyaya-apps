@@ -57,6 +57,7 @@
   let ws = null;
   let currentTaskId = null;
   let isProcessing = false;
+  let currentAbort = null; // 进行中的解析请求的中止控制器（长 agent 循环可手动停）
   let currentTool = 'photocraft';
   let panelOpen = false;
   let reconnectTimer = null;
@@ -1121,6 +1122,7 @@
       <div id="ai-input-wrap">
         <textarea id="ai-msg-input" rows="1" placeholder="描述你的需求…" disabled></textarea>
         <button id="ai-attach-btn" title="附图（也可拖拽或粘贴）">📎</button>
+        <button id="ai-stop-btn" title="停止" style="display:none;background:#7a3b3b;border:none;color:#fff;width:28px;height:28px;border-radius:8px;cursor:pointer;font-size:13px;line-height:1">■</button>
         <button id="ai-send-btn" disabled>↑</button>
       </div>
     </div>
@@ -1138,6 +1140,7 @@
   const messagesEl = document.getElementById('ai-widget-messages');
   const msgInput = document.getElementById('ai-msg-input');
   const sendBtn = document.getElementById('ai-send-btn');
+  const stopBtn = document.getElementById('ai-stop-btn');
   const attachBtn = document.getElementById('ai-attach-btn');
   const fileInput = document.getElementById('ai-file-input');
   const attachPreview = document.getElementById('ai-attach-preview');
@@ -1681,12 +1684,13 @@
   }
 
   // ── SSE 流式解析（B1：进度 + 每步文本 + result），失败由调用方回退一次性 POST ──
-  async function parseViaStream(payload, onStatus, onDelta) {
+  async function parseViaStream(payload, onStatus, onDelta, signal) {
     await baseReady;
     const res = await fetch(API_BASE + '/api/parse/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
       body: JSON.stringify(Object.assign({}, payload, { token: WIDGET_TOKEN, sessionId: CHAT_SESSION })),
+      signal: signal,
     });
     if (!res.ok || !res.body || !res.body.getReader) throw new Error('stream HTTP ' + res.status);
     const reader = res.body.getReader();
@@ -1732,6 +1736,8 @@
     msgInput.value = '';
     isProcessing = true;
     sendBtn.disabled = true;
+    if (stopBtn) stopBtn.style.display = '';
+    currentAbort = (typeof AbortController === 'function') ? new AbortController() : null;
     addMsg('user', text);
 
     try {
@@ -1772,6 +1778,7 @@
 
       // 优先 SSE 流式（实时进度/文本）；不支持或出错则回退一次性 POST /api/parse。
       let data;
+      let aborted = false;
       // dsh 过程叙述块：delta 文本追加进去（有内容才显示）。
       const procEl = addMsg('system', '');
       procEl.className = 'msg system';
@@ -1779,18 +1786,24 @@
       try {
         data = await parseViaStream(payload,
           function (t) { if (liveEl) liveEl.textContent = '🤖 ' + t; },
-          function (d) { procEl.style.display = ''; procEl.textContent += (procEl.textContent ? '\n' : '') + d; messagesEl.scrollTop = messagesEl.scrollHeight; });
+          function (d) { procEl.style.display = ''; procEl.textContent += (procEl.textContent ? '\n' : '') + d; messagesEl.scrollTop = messagesEl.scrollHeight; },
+          currentAbort ? currentAbort.signal : undefined);
       } catch (se) {
-        console.warn('[AI Widget] 流式解析失败，回退一次性 POST:', se && se.message);
-        await baseReady;
-        const res = await fetch(API_BASE + '/api/parse', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
-          body: JSON.stringify(payload),
-        });
-        data = await res.json();
+        if (se && se.name === 'AbortError') {
+          aborted = true;
+        } else {
+          console.warn('[AI Widget] 流式解析失败，回退一次性 POST:', se && se.message);
+          await baseReady;
+          const res = await fetch(API_BASE + '/api/parse', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
+            body: JSON.stringify(payload),
+          });
+          data = await res.json();
+        }
       }
       if (procEl && !procEl.textContent) procEl.remove();
+      if (aborted) { addMsg('system', '⏹ 已停止'); return; }
 
       if (data.commands && data.commands.length > 0) {
         activeCommands = data.commands;
@@ -1826,11 +1839,16 @@
       addMsg('error', '❌ 请求失败: ' + err.message);
     } finally {
       isProcessing = false;
+      currentAbort = null;
       sendBtn.disabled = false;
+      if (stopBtn) stopBtn.style.display = 'none';
     }
   }
 
   sendBtn.addEventListener('click', send);
+  if (stopBtn) stopBtn.addEventListener('click', function () {
+    if (currentAbort) { try { currentAbort.abort(); } catch (e) {} }
+  });
   msgInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
