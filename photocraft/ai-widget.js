@@ -24,7 +24,9 @@
   const TUNNEL_URL = 'https://ai.muyaya.world';
 
   let API_BASE = TUNNEL_URL;
-  let WS_URL = TUNNEL_URL.replace('https:', 'wss:') + '/ws?key=bubu';
+  // 工作区 token：agent 在 loop 里用它经 WS 定向拉取本浏览器实时状态（observe→act）。
+  const WIDGET_TOKEN = 'wt_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  let WS_URL = TUNNEL_URL.replace('https:', 'wss:') + '/ws?key=bubu&t=' + WIDGET_TOKEN;
   const API_KEY = 'bubu';
 
   /** 探一下站内代理在不在；有就用同源 /ai（含 ws），没有就用隧道。 */
@@ -32,7 +34,7 @@
     const override = (typeof window !== 'undefined' && window.MUYAYA_AI_BASE) || null;
     if (override) {
       API_BASE = override;
-      WS_URL = override.replace(/^http/, 'ws') + '/ws?key=bubu';
+      WS_URL = override.replace(/^http/, 'ws') + '/ws?key=bubu&t=' + WIDGET_TOKEN;
       return Promise.resolve(API_BASE);
     }
     if (typeof fetch !== 'function' || !/^https?:$/.test(location.protocol)) return Promise.resolve(API_BASE);
@@ -43,7 +45,7 @@
         if (timer) clearTimeout(timer);
         if (!r.ok) return API_BASE;
         API_BASE = STATION_BASE;
-        WS_URL = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + STATION_BASE + '/ws?key=bubu';
+        WS_URL = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + STATION_BASE + '/ws?key=bubu&t=' + WIDGET_TOKEN;
         return API_BASE;
       })
       .catch(function () { if (timer) clearTimeout(timer); return API_BASE; });
@@ -1145,6 +1147,39 @@
   const stateSel = document.getElementById('ai-state-sel');
   const stateRefresh = document.getElementById('ai-state-refresh');
 
+  // ── agent 主动观察工作区（经 WS 往返）：按编辑器回结构化数据，或截图 ──
+  async function collectWorkspaceState(kind) {
+    try {
+      if (kind === 'screenshot') {
+        const shot = grabWorkCanvas(1024, 0.82);
+        return shot ? { kind: 'screenshot', image: shot.dataUrl, w: shot.width, h: shot.height }
+                    : { kind: 'screenshot', error: 'no canvas' };
+      }
+      if (editorType === 'cadcraft') {
+        let d = null;
+        if (window.cadcraft && typeof window.cadcraft.docInspect === 'function')
+          d = await window.cadcraft.docInspect({ entities: true, limit: 150 });
+        else if (window.cadcraft && typeof window.cadcraft.request === 'function')
+          d = await window.cadcraft.request('drawing.inspect', { entities: true, limit: 150 });
+        return { kind: 'state', editor: 'cadcraft', drawing: d };
+      }
+      if (editorType === 'lightcraft') {
+        let vals = null;
+        try { vals = JSON.parse(await window.lightcraft.command('develop.get', '{}')); } catch (e) { vals = null; }
+        return { kind: 'state', editor: 'lightcraft', values: vals };
+      }
+      const snap = await inspectDocumentState();
+      return { kind: 'state', editor: editorType, doc: snap };
+    } catch (e) {
+      return { kind: kind, error: (e && e.message) || 'inspect failed' };
+    }
+  }
+  async function handleAgentInspect(msg) {
+    const data = await collectWorkspaceState(msg.kind || 'state');
+    try { ws.send(JSON.stringify({ type: 'agent_inspect_result', reqId: msg.reqId, data })); }
+    catch (e) { console.warn('[AI Widget] agent_inspect reply failed:', e && e.message); }
+  }
+
   // ── WebSocket ──
   async function connectWS() {
     if (ws && ws.readyState <= 1) return;
@@ -1164,6 +1199,7 @@
     ws.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
+        if (msg && msg.type === 'agent_inspect') { handleAgentInspect(msg); return; }
         handleServerMsg(msg);
       } catch (err) {
         console.error('[AI Widget] Message parse error:', err);
@@ -1618,7 +1654,7 @@
     const res = await fetch(API_BASE + '/api/parse/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(Object.assign({}, payload, { token: WIDGET_TOKEN })),
     });
     if (!res.ok || !res.body || !res.body.getReader) throw new Error('stream HTTP ' + res.status);
     const reader = res.body.getReader();
