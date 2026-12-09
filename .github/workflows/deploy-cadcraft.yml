@@ -222,7 +222,7 @@ jobs:
           # 必须把组件一起放进 cadcraft/，否则上线后加载不到（rsync --delete 会删掉线上临时副本）。
           if [ -f ai-widget.js ]; then
             cp ai-widget.js cadcraft/ai-widget.js
-            grep -q 'src="ai-widget.js"' cadcraft/index.html \
+            grep -q 'src="ai-widget.js' cadcraft/index.html \
               || sed -i 's#</body>#<script src="ai-widget.js"></script>\n</body>#' cadcraft/index.html
             echo "ok: ai-widget.js 已就位并注入"
           else
