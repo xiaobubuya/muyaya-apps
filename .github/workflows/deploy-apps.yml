@@ -190,8 +190,12 @@ jobs:
             WASM_NAME=$(basename "$(ls photocraft/photocraft-web-*_bg.wasm | head -1)")
             JS_NAME=$(basename "$(ls photocraft/photocraft-web-[0-9a-f]*.js | grep -v boot | head -1)")
             echo "  模板替换: wasm=$WASM_NAME js=$JS_NAME"
-            sed -e "s/__WASM_FILE__/$WASM_NAME/g" -e "s/__JS_FILE__/$JS_NAME/g" \
+            # 重算主 JS 的 SRI（模板用占位符 __JS_INTEGRITY__，避免硬编码失配）
+            JS_INTEG=$(openssl dgst -sha384 -binary "photocraft/$JS_NAME" | openssl base64 -A)
+            sed -e "s/__WASM_FILE__/$WASM_NAME/g" -e "s/__JS_FILE__/$JS_NAME/g" -e "s#__JS_INTEGRITY__#$JS_INTEG#g" \
               templates/photocraft-index.template.html > photocraft/index.html
+            grep -qF "sha384-$JS_INTEG" photocraft/index.html \
+              || { echo '::error::index.html 主 JS integrity 未正确写入'; exit 1; }
             grep -q 'pc_progress_text' photocraft/index.html \
               || { echo "::error::index.html 缺进度条（模板替换失败）"; exit 1; }
             grep -q "$WASM_NAME" photocraft/index.html \
