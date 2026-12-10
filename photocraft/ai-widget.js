@@ -60,6 +60,8 @@
   let currentAbort = null; // 进行中的解析请求的中止控制器（长 agent 循环可手动停）
   let currentTool = 'photocraft';
   let panelOpen = false;
+  // 思考档位：低/中/高。默认高（准确优先），记住用户上次选择。随请求发 payload.reasoning。
+  let currentReasoning = (function () { try { var v = localStorage.getItem('ai-reasoning'); return (v === 'low' || v === 'medium' || v === 'high') ? v : 'high'; } catch (e) { return 'high'; } })();
   let reconnectTimer = null;
   let reconnectAttempts = 0;
   let editorType = null; // 'studio' | 'photocraft' | 'lightcraft' | null
@@ -938,24 +940,31 @@
   // 都是深色，原来的暖米色面板（#f7f3ea）贴在旁边非常跳，这是"丑"的主因。
   // 现在面板取编辑器同色域 + 玻璃拟态，融入而不抢戏。
   const css = `
-    /* ── 唤起手柄（收起态）── */
-    #ai-widget-handle{position:fixed;z-index:99999;right:0;top:50%;transform:translateY(-50%);
-      background:rgba(30,33,38,.96);color:#c8c5c0;border:1px solid rgba(255,255,255,.10);border-right:none;
-      border-radius:10px 0 0 10px;padding:14px 7px;cursor:pointer;font-size:11.5px;font-family:inherit;
-      writing-mode:vertical-rl;letter-spacing:.14em;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
-      box-shadow:-4px 0 18px rgba(0,0,0,.32);transition:background .15s,color .15s}
-    #ai-widget-handle:hover{background:rgba(42,46,53,.98);color:#f0eeea}
-    #ai-widget-handle.hidden{display:none}
+    /* ── 悬浮球（收起态，可拖拽，位置记忆）── */
+    #ai-orb{position:fixed;z-index:99999;right:22px;bottom:22px;width:56px;height:56px;
+      border-radius:50%;border:none;cursor:pointer;display:flex;align-items:center;justify-content:center;
+      background:radial-gradient(120% 120% at 30% 25%,#6d9bff 0%,#5b8def 38%,#7b5cf0 78%,#8b5cf6 100%);
+      box-shadow:0 8px 26px rgba(91,141,239,.42),0 2px 8px rgba(0,0,0,.35);
+      color:#fff;transition:transform .18s,box-shadow .18s,opacity .2s;
+      user-select:none;-webkit-user-select:none;touch-action:none}
+    #ai-orb:hover{transform:scale(1.06);box-shadow:0 10px 32px rgba(91,141,239,.55),0 2px 8px rgba(0,0,0,.35)}
+    #ai-orb.hidden{display:none}
+    #ai-orb .glyph{width:26px;height:26px;pointer-events:none;display:block}
+    #ai-orb::after{content:"";position:absolute;inset:-3px;border-radius:50%;
+      border:2px solid rgba(123,92,240,.55);opacity:0}
+    #ai-orb.busy::after{animation:ai-orb-pulse 1.6s ease-out infinite}
+    @keyframes ai-orb-pulse{0%{opacity:.7;transform:scale(.92)}70%{opacity:0;transform:scale(1.35)}100%{opacity:0}}
 
-    /* ── 面板 ── */
-    #ai-widget-panel{position:fixed;z-index:99998;top:0;right:0;bottom:0;width:360px;max-height:none;
-      background:rgba(26,29,33,.95);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
-      color:#e8e6e3;border-left:1px solid rgba(255,255,255,.09);
-      display:none;flex-direction:column;
-      box-shadow:-16px 0 48px rgba(0,0,0,.48);overflow:hidden;
-      transform:translateX(100%);transition:transform .22s ease}
-    #ai-widget-panel.open{display:flex;transform:none}
-    @media (max-width:760px){#ai-widget-panel{width:min(360px,92vw)}}
+    /* ── 悬浮卡片（展开态，从球位置弹出）── */
+    #ai-widget-panel{position:fixed;z-index:99998;right:22px;bottom:90px;width:380px;height:min(560px,72vh);
+      background:rgba(26,29,33,.96);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+      color:#e8e6e3;border:1px solid rgba(255,255,255,.09);border-radius:20px;
+      display:flex;flex-direction:column;
+      box-shadow:0 24px 60px rgba(0,0,0,.55);overflow:hidden;
+      transform-origin:bottom right;transform:scale(.6);opacity:0;visibility:hidden;pointer-events:none;
+      transition:transform .2s cubic-bezier(.22,.61,.36,1),opacity .18s,visibility .2s}
+    #ai-widget-panel.open{transform:scale(1);opacity:1;visibility:visible;pointer-events:auto}
+    @media (max-width:760px){#ai-widget-panel{width:min(380px,94vw);right:12px;bottom:78px;height:min(560px,70vh)}}
 
     /* ── 顶栏：标题 + 连接态 + 收起 ── */
     #ai-widget-header{display:flex;align-items:center;gap:8px;padding:12px 14px 10px;
@@ -1057,6 +1066,14 @@
     #ai-send-btn:hover:not(:disabled){background:#fff}
     #ai-send-btn:disabled{opacity:.32;cursor:default}
 
+    /* ── 思考档位 pill（低/中/高）── */
+    #ai-reasoning-pill{display:flex;align-items:center;gap:2px;background:#22262b;border:1px solid #30353c;
+      border-radius:9px;padding:2px;flex-shrink:0}
+    #ai-reasoning-pill button{background:none;border:none;color:#7a7e85;font-size:11px;cursor:pointer;
+      padding:3px 7px;border-radius:6px;line-height:1;font-family:inherit;transition:.12s}
+    #ai-reasoning-pill button:hover{color:#c8c5c0}
+    #ai-reasoning-pill button.active{background:linear-gradient(135deg,#5b8def,#8b5cf6);color:#fff}
+
     /* ── 底部提示 ── */
     #ai-widget-hint{text-align:center;color:#585c62;font-size:10.5px;padding:8px 14px 12px;
       flex-shrink:0;line-height:1.5}
@@ -1080,11 +1097,13 @@
 
   // ── Inject HTML ──
   // 无悬浮球：抽屉收起时用右侧竖条手柄唤起
-  const handle = document.createElement('button');
-  handle.id = 'ai-widget-handle';
-  handle.title = '展开 AI 助手';
-  handle.innerHTML = '<span>AI 助手</span>';
-  document.body.appendChild(handle);
+  const orb = document.createElement('button');
+  orb.id = 'ai-orb';
+  orb.title = 'AI 助手（可拖动）';
+  orb.innerHTML = '<svg class="glyph" viewBox="0 0 24 24" fill="none" aria-hidden="true">'
+    + '<path d="M12 2.5l1.9 5.1 5.1 1.9-5.1 1.9L12 16.5l-1.9-5.1L5 9.5l5.1-1.9L12 2.5z" fill="#fff" opacity=".95"/>'
+    + '<path d="M18.5 14l.9 2.3 2.3.9-2.3.9-.9 2.3-.9-2.3-2.3-.9 2.3-.9.9-2.3z" fill="#fff" opacity=".8"/></svg>';
+  document.body.appendChild(orb);
 
   const panel = document.createElement('div');
   panel.id = 'ai-widget-panel';
@@ -1121,6 +1140,11 @@
     <div id="ai-widget-input">
       <div id="ai-input-wrap">
         <textarea id="ai-msg-input" rows="1" placeholder="描述你的需求…" disabled></textarea>
+        <div id="ai-reasoning-pill" title="思考档位：越高越准但越慢">
+          <button data-level="low">低</button>
+          <button data-level="medium">中</button>
+          <button data-level="high">高</button>
+        </div>
         <button id="ai-attach-btn" title="附图（也可拖拽或粘贴）">📎</button>
         <button id="ai-stop-btn" title="停止" style="display:none;background:#7a3b3b;border:none;color:#fff;width:28px;height:28px;border-radius:8px;cursor:pointer;font-size:13px;line-height:1">■</button>
         <button id="ai-send-btn" disabled>↑</button>
@@ -1163,9 +1187,9 @@
       if (editorType === 'cadcraft') {
         let d = null;
         if (window.cadcraft && typeof window.cadcraft.docInspect === 'function')
-          d = await window.cadcraft.docInspect({ entities: true, limit: 150 });
+          d = await window.cadcraft.docInspect({ entities: true, limit: 60 });
         else if (window.cadcraft && typeof window.cadcraft.request === 'function')
-          d = await window.cadcraft.request('drawing.inspect', { entities: true, limit: 150 });
+          d = await window.cadcraft.request('drawing.inspect', { entities: true, limit: 60 });
         return { kind: 'state', editor: 'cadcraft', drawing: d };
       }
       if (editorType === 'lightcraft') {
@@ -1672,9 +1696,9 @@
     if (editorType !== 'cadcraft') return null;
     try {
       if (window.cadcraft && typeof window.cadcraft.docInspect === 'function')
-        return await window.cadcraft.docInspect({ entities: true, limit: 80 });
+        return await window.cadcraft.docInspect({ entities: true, limit: 60 });
       if (window.cadcraft && typeof window.cadcraft.request === 'function')
-        return await window.cadcraft.request('drawing.inspect', { entities: true, limit: 80 });
+        return await window.cadcraft.request('drawing.inspect', { entities: true, limit: 60 });
     } catch (e) { return null; }
     return null;
   }
@@ -1695,10 +1719,11 @@
         }
         var counts = Object.keys(byKind).map(function (k) { return k + ':' + byKind[k]; }).join(', ');
         lines.push('实体总数: ' + ents.length + (counts ? ' （' + counts + '）' : ''));
-        lines.push('实体明细(最多 40 条，含 handle 与几何):');
-        for (var j = 0; j < Math.min(40, ents.length); j++) {
-          lines.push('  - ' + JSON.stringify(ents[j]).slice(0, 220));
+        lines.push('实体明细(最多 16 条，精简几何):');
+        for (var j = 0; j < Math.min(16, ents.length); j++) {
+          lines.push('  - ' + JSON.stringify(ents[j]).slice(0, 160));
         }
+        if (ents.length > 16) lines.push('  …（其余 ' + (ents.length - 16) + ' 条略；需要精确坐标请用 inspect kind=state 查询）');
       }
       if (!lines.length) return JSON.stringify(d).slice(0, 2000);
       return lines.join('\n');
@@ -1759,6 +1784,7 @@
     isProcessing = true;
     sendBtn.disabled = true;
     if (stopBtn) stopBtn.style.display = '';
+    orb.classList.add('busy');
     currentAbort = (typeof AbortController === 'function') ? new AbortController() : null;
     addMsg('user', text);
 
@@ -1770,7 +1796,7 @@
       // 每轮重读才准（AI 不能靠记忆判断"现在是什么样"）。
       const snap = await inspectDocumentState();
       renderStateBar(snap);   // 顺手刷新状态条，让用户看到 AI 的"视野"
-      const payload = { message: text, tool: currentTool };
+      const payload = { message: text, tool: currentTool, reasoning: currentReasoning };
       if (currentTool === 'cadcraft') {
         const cc = await ensureCadCommands(); if (cc) payload.commands = cc;
         const cdt = cadDocStateText(await ensureCadDocState()); if (cdt) payload.docStateText = cdt;
@@ -1862,6 +1888,7 @@
     } finally {
       isProcessing = false;
       currentAbort = null;
+      orb.classList.remove('busy');
       sendBtn.disabled = false;
       if (stopBtn) stopBtn.style.display = 'none';
     }
@@ -1881,55 +1908,119 @@
   // ── 撤销交给原生 Ctrl+Z（UI 不重复提供按钮）──
 
   // ── Panel toggle ──
-  handle.addEventListener('click', async () => {
+  // ── 悬浮卡片：相对球定位（clamp 到视口）──
+  function positionCard() {
+    var W = 380, H = panel.offsetHeight || 560;
+    var r = orb.getBoundingClientRect();
+    var left = Math.min(Math.max(12, r.left + r.width / 2 - W / 2), Math.max(12, window.innerWidth - W - 12));
+    var top = r.top - H - 12;
+    if (top < 12) top = Math.min(window.innerHeight - H - 12, r.top + r.height + 12);
+    panel.style.right = 'auto'; panel.style.bottom = 'auto';
+    panel.style.left = left + 'px'; panel.style.top = Math.max(12, top) + 'px';
+    panel.style.transformOrigin = (r.top - H < 12) ? 'bottom center' : 'bottom right';
+  }
+
+  async function openPanel() {
     panelOpen = true;
+    positionCard();
     panel.classList.add('open');
-    handle.style.display = 'none';
+    orb.classList.add('hidden');
+    connectWS();
+    // 打开面板就读一次文档状态，让用户立刻看到 AI 的"视野"
+    refreshStateBar(true);
 
-    if (panelOpen) {
-      placePanel();
-      connectWS();
-      // 打开面板就读一次文档状态，让用户立刻看到 AI 的"视野"
-      refreshStateBar(true);
-
-      // Detect editor
-      const editorName = detectEditor();
-      if (editorName) {
-        // Check for PhotoCraft AI Bridge (new API)
-        if (editorType === 'lightcraft') {
-          const ok = await lightcraftHasImage();
-          addMsg('system', ok
-            ? '🔗 已连接 LightCraft（develop.set）'
-            : '⚠️ LightCraft 里还没有打开的照片，先导一张进来再说话');
-        } else if (editorType === 'photocraft' && hasPhotoCraftAIBridge()) {
-          addMsg('system', '🔗 已连接 PhotoCraft AI Bridge（新 API）');
-        } else if (editorType === 'photocraft') {
-          addMsg('system', '🔗 已连接 PhotoCraft（Canvas 降级模式）');
-        } else {
-          addMsg('system', '🔗 已连接 ' + editorName + ' 编辑器');
-        }
-
-        // Enable input
-        msgInput.disabled = false;
-        sendBtn.disabled = false;
-  
-        // Show appropriate placeholder
-        msgInput.placeholder = editorType === 'studio'
-          ? '描述你的需求，如：调亮一点、加暖色调、画个房子...'
-          : '描述你的需求...';
+    // Detect editor
+    const editorName = detectEditor();
+    if (editorName) {
+      if (editorType === 'lightcraft') {
+        const ok = await lightcraftHasImage();
+        addMsg('system', ok
+          ? '🔗 已连接 LightCraft（develop.set）'
+          : '⚠️ LightCraft 里还没有打开的照片，先导一张进来再说话');
+      } else if (editorType === 'photocraft' && hasPhotoCraftAIBridge()) {
+        addMsg('system', '🔗 已连接 PhotoCraft AI Bridge（新 API）');
+      } else if (editorType === 'photocraft') {
+        addMsg('system', '🔗 已连接 PhotoCraft（Canvas 降级模式）');
       } else {
-        addMsg('system', '⚠️ 未检测到编辑器，请先打开 PhotoCraft 或 LightCraft 页面');
+        addMsg('system', '🔗 已连接 ' + editorName + ' 编辑器');
       }
-
-      msgInput.focus();
+      msgInput.disabled = false;
+      sendBtn.disabled = false;
+      msgInput.placeholder = editorType === 'studio'
+        ? '描述你的需求，如：调亮一点、加暖色调、画个房子...'
+        : '描述你的需求...';
+    } else {
+      addMsg('system', '⚠️ 未检测到编辑器，请先打开 PhotoCraft 或 LightCraft 页面');
     }
-  });
+    msgInput.focus();
+  }
 
-  document.getElementById('ai-widget-close').addEventListener('click', () => {
+  function closePanel() {
     panelOpen = false;
     panel.classList.remove('open');
-    handle.style.display = '';
-  });
+    orb.classList.remove('hidden');
+  }
+
+  // ── 悬浮球：点击展开 / 拖拽改位置（记忆坐标）──
+  (function initOrb() {
+    try {
+      var pos = JSON.parse(localStorage.getItem('ai-orb-pos') || 'null');
+      if (pos && typeof pos.left === 'number' && typeof pos.top === 'number') {
+        orb.style.right = 'auto'; orb.style.bottom = 'auto';
+        orb.style.left = Math.min(Math.max(8, pos.left), window.innerWidth - 64) + 'px';
+        orb.style.top = Math.min(Math.max(8, pos.top), window.innerHeight - 64) + 'px';
+      }
+    } catch (e) {}
+
+    var dragging = false, moved = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    orb.addEventListener('pointerdown', function (e) {
+      dragging = true; moved = false; sx = e.clientX; sy = e.clientY;
+      var r = orb.getBoundingClientRect(); ox = r.left; oy = r.top;
+      orb.setPointerCapture && orb.setPointerCapture(e.pointerId);
+    });
+    orb.addEventListener('pointermove', function (e) {
+      if (!dragging) return;
+      var dx = e.clientX - sx, dy = e.clientY - sy;
+      if (Math.abs(dx) > 6 || Math.abs(dy) > 6) moved = true;
+      if (moved) {
+        var L = Math.min(Math.max(8, ox + dx), window.innerWidth - 64);
+        var T = Math.min(Math.max(8, oy + dy), window.innerHeight - 64);
+        orb.style.right = 'auto'; orb.style.bottom = 'auto';
+        orb.style.left = L + 'px'; orb.style.top = T + 'px';
+      }
+    });
+    orb.addEventListener('pointerup', function (e) {
+      if (!dragging) return;
+      dragging = false;
+      orb.releasePointerCapture && orb.releasePointerCapture(e.pointerId);
+      if (moved) {
+        var r = orb.getBoundingClientRect();
+        try { localStorage.setItem('ai-orb-pos', JSON.stringify({ left: r.left, top: r.top })); } catch (err) {}
+      } else {
+        openPanel();
+      }
+    });
+  })();
+
+  document.getElementById('ai-widget-close').addEventListener('click', closePanel);
+
+  // ── 思考档位 pill ──
+  (function initPill() {
+    var pill = document.getElementById('ai-reasoning-pill');
+    if (!pill) return;
+    function paint() {
+      var bs = pill.querySelectorAll('button');
+      for (var i = 0; i < bs.length; i++) bs[i].classList.toggle('active', bs[i].getAttribute('data-level') === currentReasoning);
+    }
+    pill.addEventListener('click', function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button[data-level]') : null;
+      if (!b) return;
+      currentReasoning = b.getAttribute('data-level');
+      try { localStorage.setItem('ai-reasoning', currentReasoning); } catch (err) {}
+      paint();
+    });
+    paint();
+  })();
 
   // ── Drag & drop ──
   panel.addEventListener('dragover', (e) => { e.preventDefault(); panel.style.borderColor = '#262320'; });
@@ -2250,7 +2341,7 @@
   /** 把一句 prompt 交给后端解析成原生命令 */
   async function requestParse(message) {
     await baseReady;
-    const payload = { message: message, tool: currentTool };
+    const payload = { message: message, tool: currentTool, reasoning: currentReasoning };
     if (currentTool === 'cadcraft') {
       const cc = await ensureCadCommands(); if (cc) payload.commands = cc;
       const cdt = cadDocStateText(await ensureCadDocState()); if (cdt) payload.docStateText = cdt;
