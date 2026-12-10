@@ -1803,6 +1803,7 @@
         }
       }
       if (procEl && !procEl.textContent) procEl.remove();
+      if (liveEl) liveEl.remove();
       if (aborted) { addMsg('system', '⏹ 已停止'); return; }
 
       if (data.commands && data.commands.length > 0) {
