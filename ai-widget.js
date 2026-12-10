@@ -1066,13 +1066,15 @@
     #ai-send-btn:hover:not(:disabled){background:#fff}
     #ai-send-btn:disabled{opacity:.32;cursor:default}
 
-    /* ── 思考档位 pill（低/中/高）── */
-    #ai-reasoning-pill{display:flex;align-items:center;gap:2px;background:#22262b;border:1px solid #30353c;
-      border-radius:9px;padding:2px;flex-shrink:0}
-    #ai-reasoning-pill button{background:none;border:none;color:#7a7e85;font-size:11px;cursor:pointer;
-      padding:3px 7px;border-radius:6px;line-height:1;font-family:inherit;transition:.12s}
-    #ai-reasoning-pill button:hover{color:#c8c5c0}
-    #ai-reasoning-pill button.active{background:linear-gradient(135deg,#5b8def,#8b5cf6);color:#fff}
+    /* ── 思考等级选择框 ── */
+    #ai-reasoning-wrap{display:flex;align-items:center;gap:5px;flex-shrink:0}
+    #ai-reasoning-wrap .lbl{font-size:10.5px;color:#7a7e85;white-space:nowrap}
+    #ai-reasoning-select{background:#22262b;border:1px solid #30353c;color:#c8c5c0;
+      font-size:11.5px;font-family:inherit;border-radius:8px;padding:4px 6px;cursor:pointer;
+      outline:none;line-height:1}
+    #ai-reasoning-select:hover{border-color:#4a5563;color:#e8e6e3}
+    #ai-reasoning-select:focus{border-color:#5b8def}
+    #ai-reasoning-select option{background:#22262b;color:#e8e6e3}
 
     /* ── 底部提示 ── */
     #ai-widget-hint{text-align:center;color:#585c62;font-size:10.5px;padding:8px 14px 12px;
@@ -1140,11 +1142,14 @@
     <div id="ai-widget-input">
       <div id="ai-input-wrap">
         <textarea id="ai-msg-input" rows="1" placeholder="描述你的需求…" disabled></textarea>
-        <div id="ai-reasoning-pill" title="思考档位：越高越准但越慢">
-          <button data-level="low">低</button>
-          <button data-level="medium">中</button>
-          <button data-level="high">高</button>
-        </div>
+        <label id="ai-reasoning-wrap" title="思考等级：越高越准但越慢">
+          <span class="lbl">思考等级</span>
+          <select id="ai-reasoning-select">
+            <option value="low">低</option>
+            <option value="medium">中</option>
+            <option value="high">高</option>
+          </select>
+        </label>
         <button id="ai-attach-btn" title="附图（也可拖拽或粘贴）">📎</button>
         <button id="ai-stop-btn" title="停止" style="display:none;background:#7a3b3b;border:none;color:#fff;width:28px;height:28px;border-radius:8px;cursor:pointer;font-size:13px;line-height:1">■</button>
         <button id="ai-send-btn" disabled>↑</button>
@@ -2004,22 +2009,15 @@
 
   document.getElementById('ai-widget-close').addEventListener('click', closePanel);
 
-  // ── 思考档位 pill ──
-  (function initPill() {
-    var pill = document.getElementById('ai-reasoning-pill');
-    if (!pill) return;
-    function paint() {
-      var bs = pill.querySelectorAll('button');
-      for (var i = 0; i < bs.length; i++) bs[i].classList.toggle('active', bs[i].getAttribute('data-level') === currentReasoning);
-    }
-    pill.addEventListener('click', function (e) {
-      var b = e.target && e.target.closest ? e.target.closest('button[data-level]') : null;
-      if (!b) return;
-      currentReasoning = b.getAttribute('data-level');
+  // ── 思考等级选择框 ──
+  (function initReasoning() {
+    var sel = document.getElementById('ai-reasoning-select');
+    if (!sel) return;
+    sel.value = currentReasoning;
+    sel.addEventListener('change', function () {
+      currentReasoning = sel.value;
       try { localStorage.setItem('ai-reasoning', currentReasoning); } catch (err) {}
-      paint();
     });
-    paint();
   })();
 
   // ── Drag & drop ──
