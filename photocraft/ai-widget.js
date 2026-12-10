@@ -977,9 +977,6 @@
     #ai-widget-header .dot{width:5px;height:5px;border-radius:50%;background:#6b6f75}
     #ai-widget-header .dot.online{background:#5c9a5c;box-shadow:0 0 0 3px rgba(92,154,92,.16)}
     #ai-widget-header .dot.offline{background:#a34a3a}
-    #ai-widget-close{background:none;border:none;color:#6b6f75;font-size:15px;cursor:pointer;
-      padding:3px 7px;border-radius:5px;line-height:1;flex-shrink:0}
-    #ai-widget-close:hover{background:rgba(255,255,255,.07);color:#e8e6e3}
 
     /* ── 状态条：AI 当前"看到"什么 ── */
     #ai-state-bar{display:flex;align-items:center;gap:6px;padding:7px 14px;flex-shrink:0;
@@ -1113,7 +1110,6 @@
     <div id="ai-widget-header">
       <span class="title"><span class="mark"></span>AI 助手</span>
       <span class="status"><span class="dot" id="ai-widget-dot"></span><span id="ai-widget-status-text">连接中</span></span>
-      <button id="ai-widget-close" title="收起">⟩</button>
     </div>
 
     <!-- 状态条：AI 当前"看到"什么。有选区时会高亮，因为它会改变 AI 的行为。
@@ -1915,7 +1911,7 @@
   // ── Panel toggle ──
   // ── 悬浮卡片：相对球定位（clamp 到视口）──
   function positionCard() {
-    var W = 380, H = panel.offsetHeight || 560;
+    var W = panel.offsetWidth || 380, H = panel.offsetHeight || 560;
     var r = orb.getBoundingClientRect();
     var left = Math.min(Math.max(12, r.left + r.width / 2 - W / 2), Math.max(12, window.innerWidth - W - 12));
     var top = r.top - H - 12;
@@ -2007,7 +2003,12 @@
     });
   })();
 
-  document.getElementById('ai-widget-close').addEventListener('click', closePanel);
+  // ── 点击卡片外部 → 收回悬浮球（关闭按钮已移除，点框外即收起）──
+  document.addEventListener('pointerdown', function (e) {
+    if (!panelOpen) return;
+    if (panel.contains(e.target) || orb.contains(e.target)) return;
+    closePanel();
+  }, true);
 
   // ── 思考等级选择框 ──
   (function initReasoning() {
