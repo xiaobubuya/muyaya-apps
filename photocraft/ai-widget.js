@@ -1186,6 +1186,28 @@
   }
   // agent 主动执行引擎命令（act）：支持单条 {id,params} 或批量 {commands:[...]}，立即作用到画布。
   async function handleAgentExecute(msg) {
+    // LightCraft 没有 window.execute_command，只有 window.lightcraft.command(id, jsonStr)；单独走它。
+    if (editorType === 'lightcraft' && hasLightCraft()) {
+      var lout = { ok: false };
+      try {
+        var llist = Array.isArray(msg.commands) ? msg.commands : [{ id: msg.id, params: msg.params || {} }];
+        var lapplied = 0, lerrors = [];
+        for (var li = 0; li < llist.length; li++) {
+          var lc = llist[li];
+          if (!lc || typeof lc.id !== 'string' || !lc.id) continue;
+          try {
+            var lp = window.lightcraft.command(lc.id, JSON.stringify(lc.params || {}));
+            if (lp && typeof lp.then === 'function') await lp;
+            lapplied++;
+          } catch (e2) { lerrors.push(lc.id + ':' + (e2 && e2.message)); }
+        }
+        lout = { ok: lerrors.length === 0, applied: lapplied };
+        if (lerrors.length) lout.errors = lerrors;
+      } catch (e) { lout = { ok: false, error: (e && e.message) || 'lightcraft execute failed' }; }
+      try { ws.send(JSON.stringify({ type: 'agent_execute_result', reqId: msg.reqId, data: lout })); }
+      catch (e) { console.warn('[AI Widget] agent_execute(light) reply failed:', e && e.message); }
+      return;
+    }
     var b = (window.wasmBindings && typeof window.wasmBindings === 'object') ? window.wasmBindings : {};
     var exec = (typeof window.execute_command === 'function') ? window.execute_command
       : (typeof b.execute_command === 'function' ? b.execute_command : null);
@@ -1803,7 +1825,6 @@
         }
       }
       if (procEl && !procEl.textContent) procEl.remove();
-      if (liveEl) liveEl.remove();
       if (aborted) { addMsg('system', '⏹ 已停止'); return; }
 
       if (data.commands && data.commands.length > 0) {
