@@ -16,16 +16,16 @@ bridge_helpers = '''
 // #[wasm_bindgen] exports in web.rs are drained at the top of PhotocraftApp::logic() and run
 // on the app's OWN live session, so edits hit the visible document.
 thread_local! {
-    static AI_CMDS: std::cell::RefCell<std::collections::VecDeque<(String, Value)>> =
+    static AI_CMDS: std::cell::RefCell<std::collections::VecDeque<(String, String)>> =
         std::cell::RefCell::new(std::collections::VecDeque::new());
     static AI_CTX: std::cell::RefCell<Option<egui::Context>> =
         std::cell::RefCell::new(None);
     static AI_HAS_DOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Enqueue a command to run on the live session next frame; request a repaint.
-pub fn ai_enqueue_command(id: &str, params: Value) {
-    AI_CMDS.with(|q| q.borrow_mut().push_back((id.to_string(), params)));
+/// Enqueue a command (id + raw JSON params) to run on the live session next frame.
+pub fn ai_enqueue_command(id: &str, params_json: &str) {
+    AI_CMDS.with(|q| q.borrow_mut().push_back((id.to_string(), params_json.to_string())));
     ai_request_repaint();
 }
 
@@ -55,8 +55,10 @@ drain = '''        // Drain AI bridge commands onto the live session before this
         loop {
             let next = AI_CMDS.with(|q| q.borrow_mut().pop_front());
             match next {
-                Some((id, params)) => {
-                    let _ = self.session.execute(&id, params);
+                Some((id, params_json)) => {
+                    if let Ok(params) = serde_json::from_str::<Value>(&params_json) {
+                        let _ = self.session.execute(&id, params);
+                    }
                 }
                 None => break,
             }
@@ -69,9 +71,7 @@ exports = '''
 // ── AI Command Bridge exports (queue-based; see photocraft_ui_egui::ai_*) ──
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn execute_command(id: &str, params_json: &str) -> Result<String, String> {
-    let params: serde_json::Value = serde_json::from_str(params_json)
-        .map_err(|e| format!("Invalid JSON params: {e}"))?;
-    photocraft_ui_egui::ai_enqueue_command(id, params);
+    photocraft_ui_egui::ai_enqueue_command(id, params_json);
     Ok("ok".to_string())
 }
 
