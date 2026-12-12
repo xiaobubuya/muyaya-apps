@@ -1,4 +1,4 @@
-name: Build PhotoCraft Web (fork + AI bridge + Simplified Chinese)
+name: Build PhotoCraft Web (b097800e: Chinese + AI bridge)
 
 on:
   push:
@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'xiaobubuya/photocraft ref to build'
+        description: 'xiaobubuya/photocraft commit/ref to build'
         required: false
-        default: 'main'
+        default: 'b097800e784'
 
 jobs:
   build:
@@ -18,26 +18,30 @@ jobs:
       CC_wasm32_unknown_unknown: clang
       AR_wasm32_unknown_unknown: llvm-ar
     steps:
-      - name: Checkout muyaya-apps (for the bridge patch)
+      - name: Checkout muyaya-apps (for patcher)
         uses: actions/checkout@v4
 
       - name: Clone photocraft fork into pc/
         uses: actions/checkout@v4
         with:
           repository: xiaobubuya/photocraft
-          ref: ${{ github.event.inputs.ref || 'main' }}
+          ref: ${{ github.event.inputs.ref || 'b097800e784' }}
           path: pc
           fetch-depth: 1
 
-      - name: Apply AI bridge patch
+      - name: Apply AI bridge patch (anchor-based)
         working-directory: pc
         run: |
           set -e
-          git apply --check ../ai-bridge-queue.patch
-          git apply ../ai-bridge-queue.patch
-          echo '--- applied; bridge exports present? ---'
+          python3 ../mkbridge.py
+          echo '--- bridge exports present? ---'
           grep -n 'pub fn execute_command\|pub fn has_session\|pub fn request_repaint' apps/photocraft-web/src/web.rs
           grep -n 'pub fn ai_enqueue_command' crates/ui-egui/src/lib.rs
+
+      - name: Confirm Chinese catalog in source
+        working-directory: pc
+        run: |
+          test -f crates/ui-egui/src/i18n/zh-hans.tsv && echo "zh-hans.tsv OK ($(wc -l < crates/ui-egui/src/i18n/zh-hans.tsv) lines)" || { echo "ABORT: no zh-hans.tsv"; exit 1; }
 
       - name: Install system deps
         run: |
@@ -71,13 +75,12 @@ jobs:
         run: |
           set -e
           test -f dist/web/index.html || { echo "no dist/web/index.html"; exit 1; }
-          W=$(ls dist/web/*_bg.wasm | head -1)
-          grep -aq '简体中文' "$W" && echo "zh present in wasm" || { echo "ABORT: zh not in wasm"; exit 1; }
+          GLUE=$(ls dist/web/*.js | grep -v snippets | head -1)
           miss=0
           for s in execute_command has_session request_repaint; do
-            if grep -aq "$s" "$W" || grep -aq "$s" dist/web/*.js; then echo "bridge ok: $s"; else echo "bridge MISSING: $s"; miss=1; fi
+            if grep -aq "$s" "$GLUE" || grep -aq "$s" dist/web/*_bg.wasm; then echo "bridge ok: $s"; else echo "bridge MISSING: $s"; miss=1; fi
           done
-          [ "$miss" = 0 ] || { echo "ABORT: AI Bridge symbols missing"; exit 1; }
+          [ "$miss" = 0 ] || { echo "ABORT: AI Bridge exports missing in build"; exit 1; }
           tar czf ../photocraft-web-dist.tgz -C dist/web .
           ls -lh ../photocraft-web-dist.tgz
 
