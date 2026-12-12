@@ -64,6 +64,8 @@
   let currentReasoning = (function () { try { var v = localStorage.getItem('ai-reasoning'); return (v === 'low' || v === 'medium' || v === 'high') ? v : 'high'; } catch (e) { return 'high'; } })();
   let reconnectTimer = null;
   let reconnectAttempts = 0;
+  let wsPingTimer = null;      // WS 心跳：每 30s 发 ping，服务端回 pong，防 nginx proxy_read_timeout 掐断空闲连接
+  let editorGreeted = false;   // "已连接 XX 编辑器"只提示一次，避免反复开关面板刷屏
   let editorType = null; // 'studio' | 'photocraft' | 'lightcraft' | null
   let activeCommands = []; // Currently active adjustment commands
   const MAX_RECONNECT = 10;
@@ -1270,6 +1272,11 @@
       reconnectAttempts = 0;
       msgInput.disabled = false;
       sendBtn.disabled = false;
+      // 心跳保活：服务端已实现 ping→pong，双向流量可重置 nginx 的空闲超时，避免每小时被掐断重连。
+      if (wsPingTimer) clearInterval(wsPingTimer);
+      wsPingTimer = setInterval(function () {
+        if (ws && ws.readyState === 1) { try { ws.send(JSON.stringify({ type: 'ping' })); } catch (e) {} }
+      }, 30000);
       console.log('[AI Widget] WebSocket connected');
     };
 
@@ -1285,12 +1292,14 @@
     };
 
     ws.onclose = () => {
+      if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
       setStatus('offline', '已断开');
       scheduleReconnect();
     };
 
     ws.onerror = (e) => {
       console.error('[AI Widget] WebSocket error:', e);
+      if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
       setStatus('offline', '已断开');
       // onerror 后通常紧跟 onclose，但为防个别浏览器不触发 onclose，这里也排重连。
       scheduleReconnect();
@@ -1933,17 +1942,20 @@
     // Detect editor
     const editorName = detectEditor();
     if (editorName) {
-      if (editorType === 'lightcraft') {
-        const ok = await lightcraftHasImage();
-        addMsg('system', ok
-          ? '🔗 已连接 LightCraft（develop.set）'
-          : '⚠️ LightCraft 里还没有打开的照片，先导一张进来再说话');
-      } else if (editorType === 'photocraft' && hasPhotoCraftAIBridge()) {
-        addMsg('system', '🔗 已连接 PhotoCraft AI Bridge（新 API）');
-      } else if (editorType === 'photocraft') {
-        addMsg('system', '🔗 已连接 PhotoCraft（Canvas 降级模式）');
-      } else {
-        addMsg('system', '🔗 已连接 ' + editorName + ' 编辑器');
+      if (!editorGreeted) {
+        if (editorType === 'lightcraft') {
+          const ok = await lightcraftHasImage();
+          addMsg('system', ok
+            ? '🔗 已连接 LightCraft（develop.set）'
+            : '⚠️ LightCraft 里还没有打开的照片，先导一张进来再说话');
+        } else if (editorType === 'photocraft' && hasPhotoCraftAIBridge()) {
+          addMsg('system', '🔗 已连接 PhotoCraft AI Bridge（新 API）');
+        } else if (editorType === 'photocraft') {
+          addMsg('system', '🔗 已连接 PhotoCraft（Canvas 降级模式）');
+        } else {
+          addMsg('system', '🔗 已连接 ' + editorName + ' 编辑器');
+        }
+        editorGreeted = true;
       }
       msgInput.disabled = false;
       sendBtn.disabled = false;
