@@ -1,14 +1,14 @@
-name: Build PhotoCraft Web (b097800e Chinese + AI bridge)
+name: Build PhotoCraft Web b097800e Chinese + AI bridge
 
 on:
   push:
     branches: [build-photocraft-web]
   workflow_dispatch:
     inputs:
-      ref:
-        description: 'xiaobubuya/photocraft commit/ref to build'
+      sha:
+        description: 'xiaobubuya/photocraft commit sha (has zh-hans)'
         required: false
-        default: 'b097800e784'
+        default: 'b097800e78405aeb2068113988898f991e707eb4'
 
 jobs:
   build:
@@ -21,27 +21,21 @@ jobs:
       - name: Checkout muyaya-apps (for patcher)
         uses: actions/checkout@v4
 
-      - name: Clone photocraft fork into pc/
-        uses: actions/checkout@v4
-        with:
-          repository: xiaobubuya/photocraft
-          ref: ${{ github.event.inputs.ref || 'b097800e784' }}
-          path: pc
-          fetch-depth: 1
+      - name: Download photocraft source (tarball, any commit)
+        run: |
+          set -e
+          SHA=${{ github.event.inputs.sha || 'b097800e78405aeb2068113988898f991e707eb4' }}
+          curl -sSL -o /tmp/pc.tar.gz "https://github.com/xiaobubuya/photocraft/archive/${SHA}.tar.gz"
+          mkdir -p pc && tar xzf /tmp/pc.tar.gz -C pc --strip-components=1
+          test -f pc/crates/ui-egui/src/i18n/zh-hans.tsv && echo "zh-hans.tsv present" || { echo "ABORT: no zh-hans.tsv"; exit 1; }
 
       - name: Apply AI bridge patch (anchor-based)
         working-directory: pc
         run: |
           set -e
           python3 ../mkbridge.py
-          echo '--- bridge exports present? ---'
           grep -n 'pub fn execute_command\|pub fn has_session\|pub fn request_repaint' apps/photocraft-web/src/web.rs
           grep -n 'pub fn ai_enqueue_command' crates/ui-egui/src/lib.rs
-
-      - name: Confirm Chinese catalog in source
-        working-directory: pc
-        run: |
-          test -f crates/ui-egui/src/i18n/zh-hans.tsv && echo "zh-hans.tsv OK ($(wc -l < crates/ui-egui/src/i18n/zh-hans.tsv) lines)" || { echo "ABORT: no zh-hans.tsv"; exit 1; }
 
       - name: Install system deps
         run: |
@@ -63,7 +57,7 @@ jobs:
           sudo install -m755 trunk /usr/local/bin/trunk
           trunk --version
 
-      - name: Build web bundle (trunk → dist/web)
+      - name: Build web bundle (trunk -> dist/web)
         working-directory: pc
         run: |
           set -e
