@@ -56,6 +56,14 @@ jobs:
           sudo install -m755 trunk /usr/local/bin/trunk
           trunk --version
 
+      - name: Fetch CJK base font for UI embed
+        working-directory: pc
+        run: |
+          set -e
+          mkdir -p crates/ui-egui/fonts
+          curl -sSL -o crates/ui-egui/fonts/han.ttf "https://muyaya.world/photocraft/fonts-cn/255-gbk.ttf"
+          test -s crates/ui-egui/fonts/han.ttf && echo "han.ttf $(stat -c%s crates/ui-egui/fonts/han.ttf) bytes"
+
       - name: Build web bundle (trunk -> dist/web)
         working-directory: pc
         run: |

@@ -109,4 +109,16 @@ web = read(WEB)
 web = insert_after_line(web, 'type Served = Arc<Mutex<ServedFonts>>;', exports, 'web-exports')
 write(WEB, web)
 
+# ---- theme.rs: embed a CJK base font into the egui UI font stack ----
+THEME = 'crates/ui-egui/src/theme.rs'
+han = '''    // ── CJK UI fallback: embed a base Chinese font so egui chrome renders Han glyphs ──
+    if let Some(han) = add(&mut fonts, "HanFallback", include_bytes!("../fonts/han.ttf")) {
+        fonts.families.entry(FontFamily::Proportional).or_default().push(han.clone());
+        fonts.families.entry(FontFamily::Monospace).or_default().push(han);
+    }
+'''
+th = read(THEME)
+th = insert_before(th, '    // Named weights fall back to the default stack for missing glyphs.', han, 'theme-han')
+write(THEME, th)
+
 print('patched OK')
