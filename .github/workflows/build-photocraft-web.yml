@@ -1,0 +1,65 @@
+name: Build PhotoCraft Web (latest upstream, Simplified Chinese)
+
+on:
+  push:
+    branches: [build-photocraft-web]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'storytold/photocraft ref to build'
+        required: false
+        default: 'main'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CC_wasm32_unknown_unknown: clang
+      AR_wasm32_unknown_unknown: llvm-ar
+    steps:
+      - name: Clone photocraft upstream
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/photocraft
+          ref: ${{ github.event.inputs.ref || 'main' }}
+          fetch-depth: 1
+
+      - name: Confirm Simplified Chinese catalog present
+        run: |
+          test -f crates/ui-egui/src/i18n/zh-hans.tsv && echo "zh-hans.tsv OK ($(wc -l < crates/ui-egui/src/i18n/zh-hans.tsv) lines)"
+          grep -q 'zh-hans' crates/ui-egui/src/i18n/mod.rs && echo "LANGUAGES has zh-hans"
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake pkg-config libssl-dev
+
+      - name: Install Rust + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install trunk (prebuilt)
+        run: |
+          set -e
+          VER=$(curl -s https://api.github.com/repos/trunk-rs/trunk/releases/latest | grep -oP '(?<="tag_name": ")v[^"]+')
+          echo "trunk $VER"
+          curl -sL "https://github.com/trunk-rs/trunk/releases/download/${VER}/trunk-x86_64-unknown-linux-gnu.tar.gz" -o trunk.tgz
+          tar xzf trunk.tgz
+          sudo install -m755 trunk /usr/local/bin/trunk
+          trunk --version
+
+      - name: Build web bundle
+        run: ./packaging/web/package.sh
+
+      - name: List output
+        run: find dist -maxdepth 3 -type f -printf '%s\t%p\n' 2>/dev/null | sort -n | tail -40 || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: photocraft-web-cn
+          path: dist/photocraft-web-*.zip
+          if-no-files-found: error
+          retention-days: 14
