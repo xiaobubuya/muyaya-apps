@@ -53,16 +53,25 @@ jobs:
           sudo install -m755 trunk /usr/local/bin/trunk
           trunk --version
 
-      - name: Build web bundle
-        run: ./packaging/web/package.sh
+      - name: Build web bundle (trunk → dist/web)
+        run: |
+          set -e
+          (cd apps/photocraft-web && trunk build --release)
+          echo '--- dist/web ---'; ls -lh dist/web
 
-      - name: List output
-        run: find dist -maxdepth 3 -type f -printf '%s\t%p\n' 2>/dev/null | sort -n | tail -40 || true
+      - name: Pack dist/web
+        run: |
+          set -e
+          test -f dist/web/index.html || { echo "no dist/web/index.html"; exit 1; }
+          # 确认中文 catalog 已编进 wasm（简体中文 作为语言名是明文 &str）
+          if grep -aq '简体中文' dist/web/*_bg.wasm; then echo "zh present in wasm"; else echo "WARN: zh name not found in wasm"; fi
+          tar czf photocraft-web-dist.tgz -C dist/web .
+          ls -lh photocraft-web-dist.tgz
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: photocraft-web-cn
-          path: dist/photocraft-web-*.zip
+          path: photocraft-web-dist.tgz
           if-no-files-found: error
           retention-days: 14
