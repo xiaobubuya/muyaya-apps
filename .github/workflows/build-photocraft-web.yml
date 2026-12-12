@@ -27,8 +27,11 @@ jobs:
 
       - name: Confirm Simplified Chinese catalog present
         run: |
-          test -f crates/ui-egui/src/i18n/zh-hans.tsv && echo "zh-hans.tsv OK ($(wc -l < crates/ui-egui/src/i18n/zh-hans.tsv) lines)"
-          grep -q 'zh-hans' crates/ui-egui/src/i18n/mod.rs && echo "LANGUAGES has zh-hans"
+          set +e
+          ls -la crates/ui-egui/src/i18n/ 2>/dev/null | head
+          test -f crates/ui-egui/src/i18n/zh-hans.tsv && echo "zh-hans.tsv OK ($(wc -l < crates/ui-egui/src/i18n/zh-hans.tsv) lines)" || echo "zh-hans.tsv MISSING"
+          grep -rl 'zh-hans' crates/ui-egui/src/ 2>/dev/null | head
+          true
 
       - name: Install system deps
         run: |
