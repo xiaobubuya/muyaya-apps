@@ -1,0 +1,97 @@
+diff --git a/apps/photocraft-web/src/web.rs b/apps/photocraft-web/src/web.rs
+index a248ecbb135..75e59e36bd9 100644
+--- a/apps/photocraft-web/src/web.rs
++++ b/apps/photocraft-web/src/web.rs
+@@ -43,6 +43,25 @@ struct ServedFonts {
+ 
+ type Served = Arc<Mutex<ServedFonts>>;
+ 
++// ── AI Command Bridge exports (queue-based; see photocraft_ui_egui::ai_*) ──
++#[wasm_bindgen::prelude::wasm_bindgen]
++pub fn execute_command(id: &str, params_json: &str) -> Result<String, String> {
++    let params: serde_json::Value = serde_json::from_str(params_json)
++        .map_err(|e| format!("Invalid JSON params: {e}"))?;
++    photocraft_ui_egui::ai_enqueue_command(id, params);
++    Ok("ok".to_string())
++}
++
++#[wasm_bindgen::prelude::wasm_bindgen]
++pub fn has_session() -> bool {
++    photocraft_ui_egui::ai_has_session()
++}
++
++#[wasm_bindgen::prelude::wasm_bindgen]
++pub fn request_repaint() {
++    photocraft_ui_egui::ai_request_repaint();
++}
++
+ pub fn start() {
+     eframe::WebLogger::init(log::LevelFilter::Info).ok();
+     wasm_bindgen_futures::spawn_local(async {
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 8bf2be90d75..2f2241aecaf 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -615,6 +615,39 @@ pub(crate) type HistJob = (DocId, u64, std::sync::mpsc::Receiver<(DocId, f64, st
+ /// The Info panel's cached sample: pixel x, y, document revision and Eyedropper Sample Size.
+ type InfoSampleKey = (i32, i32, u64, u32);
+ 
++
++// ── AI command bridge: JS → live Session via a per-frame command queue ──
++// wasm32 is single-threaded; thread_local RefCell is safe. Commands enqueued from the
++// #[wasm_bindgen] exports in web.rs are drained at the top of PhotocraftApp::logic() and run
++// on the app's OWN live session, so edits hit the visible document.
++thread_local! {
++    static AI_CMDS: std::cell::RefCell<std::collections::VecDeque<(String, Value)>> =
++        std::cell::RefCell::new(std::collections::VecDeque::new());
++    static AI_CTX: std::cell::RefCell<Option<egui::Context>> =
++        std::cell::RefCell::new(None);
++    static AI_HAS_DOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Enqueue a command to run on the live session next frame; request a repaint.
++pub fn ai_enqueue_command(id: &str, params: Value) {
++    AI_CMDS.with(|q| q.borrow_mut().push_back((id.to_string(), params)));
++    ai_request_repaint();
++}
++
++/// Ask eframe to repaint so a queued command is processed promptly.
++pub fn ai_request_repaint() {
++    AI_CTX.with(|c| {
++        if let Some(ctx) = c.borrow().as_ref() {
++            ctx.request_repaint();
++        }
++    });
++}
++
++/// Whether a document is currently open (mirrors the old bridge's has_session()).
++pub fn ai_has_session() -> bool {
++    AI_HAS_DOC.with(|r| r.get())
++}
++
+ pub struct PhotocraftApp {
+     pub session: Session,
+     pub ui: UiState,
+@@ -1984,6 +2017,22 @@ impl eframe::App for PhotocraftApp {
+     }
+ 
+     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
++        // Drain AI bridge commands onto the live session before this frame renders.
++        AI_CTX.with(|c| {
++            if c.borrow().is_none() {
++                *c.borrow_mut() = Some(ctx.clone());
++            }
++        });
++        loop {
++            let next = AI_CMDS.with(|q| q.borrow_mut().pop_front());
++            match next {
++                Some((id, params)) => {
++                    let _ = self.session.execute(&id, params);
++                }
++                None => break,
++            }
++        }
++        AI_HAS_DOC.with(|r| r.set(self.session.active().is_some()));
+         self.cap_frame_rate();
+         i18n::set_current(i18n::Lang::from_pref(&self.session.prefs().interface.language));
+         // Caps Lock state read from the OS once per frame (see `Services::caps_lock`): the canvas
