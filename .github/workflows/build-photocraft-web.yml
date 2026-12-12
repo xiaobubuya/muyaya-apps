@@ -35,7 +35,7 @@ jobs:
           set -e
           python3 ../mkbridge.py
           grep -n 'pub fn execute_command\|pub fn has_session\|pub fn request_repaint' apps/photocraft-web/src/web.rs
-          grep -n 'pub fn ai_enqueue_command' crates/ui-egui/src/lib.rs
+          grep -n 'pub fn ai_exec' crates/ui-egui/src/lib.rs
 
       - name: Install system deps
         run: |
