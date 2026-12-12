@@ -1,4 +1,4 @@
-name: Build PhotoCraft Web (latest upstream, Simplified Chinese)
+name: Build PhotoCraft Web (fork + AI bridge + Simplified Chinese)
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'storytold/photocraft ref to build'
+        description: 'xiaobubuya/photocraft ref to build'
         required: false
         default: 'main'
 
@@ -18,22 +18,26 @@ jobs:
       CC_wasm32_unknown_unknown: clang
       AR_wasm32_unknown_unknown: llvm-ar
     steps:
-      - name: Clone photocraft fork (has AI Bridge + zh-hans)
+      - name: Checkout muyaya-apps (for the bridge patch)
+        uses: actions/checkout@v4
+
+      - name: Clone photocraft fork into pc/
         uses: actions/checkout@v4
         with:
           repository: xiaobubuya/photocraft
           ref: ${{ github.event.inputs.ref || 'main' }}
+          path: pc
           fetch-depth: 1
 
-      - name: Confirm Simplified Chinese catalog present
+      - name: Apply AI bridge patch
+        working-directory: pc
         run: |
-          set +e
-          ls -la crates/ui-egui/src/i18n/ 2>/dev/null | head
-          test -f crates/ui-egui/src/i18n/zh-hans.tsv && echo "zh-hans.tsv OK ($(wc -l < crates/ui-egui/src/i18n/zh-hans.tsv) lines)" || echo "zh-hans.tsv MISSING"
-          grep -rl 'zh-hans' crates/ui-egui/src/ 2>/dev/null | head
-          echo '--- AI Bridge source present? ---'
-          ls apps/photocraft-web/src/preset_bridge.rs 2>/dev/null || echo "preset_bridge.rs MISSING (fork may lack AI Bridge)"
-          true
+          set -e
+          git apply --check ../ai-bridge-queue.patch
+          git apply ../ai-bridge-queue.patch
+          echo '--- applied; bridge exports present? ---'
+          grep -n 'pub fn execute_command\|pub fn has_session\|pub fn request_repaint' apps/photocraft-web/src/web.rs
+          grep -n 'pub fn ai_enqueue_command' crates/ui-egui/src/lib.rs
 
       - name: Install system deps
         run: |
@@ -56,26 +60,26 @@ jobs:
           trunk --version
 
       - name: Build web bundle (trunk → dist/web)
+        working-directory: pc
         run: |
           set -e
           (cd apps/photocraft-web && trunk build --release)
           echo '--- dist/web ---'; ls -lh dist/web
 
-      - name: Pack dist/web
+      - name: Gate + pack dist/web
+        working-directory: pc
         run: |
           set -e
           test -f dist/web/index.html || { echo "no dist/web/index.html"; exit 1; }
           W=$(ls dist/web/*_bg.wasm | head -1)
-          # 中文 catalog（注册表语言名）
-          grep -aq '简体中文' "$W" && echo "zh present in wasm" || echo "WARN: zh name not found in wasm"
-          # AI Bridge 闸门：缺任一符号就失败，绝不产出无 bridge 的包
+          grep -aq '简体中文' "$W" && echo "zh present in wasm" || { echo "ABORT: zh not in wasm"; exit 1; }
           miss=0
           for s in execute_command has_session request_repaint; do
             if grep -aq "$s" "$W" || grep -aq "$s" dist/web/*.js; then echo "bridge ok: $s"; else echo "bridge MISSING: $s"; miss=1; fi
           done
-          [ "$miss" = 0 ] || { echo "ABORT: AI Bridge symbols missing in build"; exit 1; }
-          tar czf photocraft-web-dist.tgz -C dist/web .
-          ls -lh photocraft-web-dist.tgz
+          [ "$miss" = 0 ] || { echo "ABORT: AI Bridge symbols missing"; exit 1; }
+          tar czf ../photocraft-web-dist.tgz -C dist/web .
+          ls -lh ../photocraft-web-dist.tgz
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
